@@ -924,6 +924,7 @@ func (p *Parser) parseCreate() (Statement, error) {
 	case lexer.TokTable:
 		return p.parseCreateTable()
 	case lexer.TokIndex:
+		p.advance() // INDEX
 		return p.parseCreateIndex(false)
 	case lexer.TokUnique:
 		p.advance()

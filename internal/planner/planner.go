@@ -1,0 +1,292 @@
+package planner
+
+import (
+	"github.com/hemish/owldb/internal/parser"
+	"github.com/hemish/owldb/internal/storage"
+)
+
+// Planner converts a validated AST into a LogicalPlan.
+type Planner struct {
+	catalog   *storage.Catalog
+	currentDB string
+}
+
+// New creates a Planner.
+func New(cat *storage.Catalog, currentDB string) *Planner {
+	return &Planner{catalog: cat, currentDB: currentDB}
+}
+
+// SetDatabase updates the active database.
+func (p *Planner) SetDatabase(db string) { p.currentDB = db }
+
+// Plan converts stmt into a LogicalPlan.
+func (p *Planner) Plan(stmt parser.Statement) (LogicalPlan, error) {
+	switch s := stmt.(type) {
+	case *parser.SelectStmt:
+		return p.planSelect(s)
+	case *parser.InsertStmt:
+		return p.planInsert(s)
+	case *parser.UpdateStmt:
+		return p.planUpdate(s)
+	case *parser.DeleteStmt:
+		return p.planDelete(s)
+	case *parser.UpsertStmt:
+		return p.planUpsert(s)
+	case *parser.MergeStmt:
+		return &MergePlan{Stmt: s}, nil
+	case *parser.CreateDatabaseStmt, *parser.DropDatabaseStmt,
+		*parser.CreateTableStmt, *parser.DropTableStmt,
+		*parser.AlterTableStmt, *parser.TruncateTableStmt,
+		*parser.CreateIndexStmt, *parser.DropIndexStmt,
+		*parser.CreateUserStmt, *parser.DropUserStmt, *parser.AlterUserStmt,
+		*parser.GrantStmt, *parser.RevokeStmt,
+		*parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+		*parser.SavepointStmt, *parser.ReleaseStmt:
+		return &DDLPlan{Stmt: s}, nil
+	case *parser.UseStmt, *parser.ShowStmt, *parser.DescribeStmt,
+		*parser.PrintStmt, *parser.VacuumStmt:
+		return &UtilityPlan{Stmt: s}, nil
+	default:
+		return &UtilityPlan{Stmt: stmt}, nil
+	}
+}
+
+// planSelect builds a plan for a SELECT statement.
+func (p *Planner) planSelect(s *parser.SelectStmt) (LogicalPlan, error) {
+	// Build the scan / join source.
+	var plan LogicalPlan
+	if s.From != nil {
+		src, err := p.planFrom(s.From)
+		if err != nil {
+			return nil, err
+		}
+		plan = src
+	}
+
+	// WHERE filter.
+	if s.Where != nil && plan != nil {
+		plan = &FilterPlan{Input: plan, Condition: s.Where}
+	}
+
+	// Detect aggregates in the SELECT list or HAVING.
+	hasAgg := containsAggregate(s.Columns) || s.Having != nil || len(s.GroupBy) > 0
+	if hasAgg {
+		plan = &AggregatePlan{
+			Input:      plan,
+			GroupBy:    s.GroupBy,
+			Aggregates: s.Columns,
+			Having:     s.Having,
+		}
+	} else {
+		// Plain projection.
+		if plan != nil {
+			plan = &ProjectPlan{Input: plan, Exprs: s.Columns, Distinct: s.Distinct}
+		} else {
+			// SELECT without FROM (e.g., SELECT 1+1)
+			plan = &ProjectPlan{Input: nil, Exprs: s.Columns, Distinct: s.Distinct}
+		}
+	}
+
+	// ORDER BY.
+	if len(s.OrderBy) > 0 {
+		plan = &SortPlan{Input: plan, OrderBy: s.OrderBy}
+	}
+
+	// LIMIT / OFFSET.
+	if s.Limit != nil || s.Offset != nil {
+		plan = &LimitPlan{Input: plan, Limit: s.Limit, Offset: s.Offset}
+	}
+
+	// UNION / INTERSECT / EXCEPT.
+	for _, u := range s.Unions {
+		right, err := p.planSelect(u.Query)
+		if err != nil {
+			return nil, err
+		}
+		plan = &UnionPlan{Left: plan, Right: right, Op: u.Op, All: u.All}
+	}
+
+	return plan, nil
+}
+
+// planFrom turns a FROM clause into a scan or join plan.
+func (p *Planner) planFrom(from *parser.FromClause) (LogicalPlan, error) {
+	var left LogicalPlan
+	if from.Derived != nil {
+		inner, err := p.planSelect(from.Derived)
+		if err != nil {
+			return nil, err
+		}
+		left = inner
+	} else {
+		left = p.planScan(from.Table, from.Alias)
+	}
+
+	for _, j := range from.Joins {
+		var right LogicalPlan
+		if j.Derived != nil {
+			inner, err := p.planSelect(j.Derived)
+			if err != nil {
+				return nil, err
+			}
+			right = inner
+		} else {
+			right = p.planScan(j.Table, j.Alias)
+		}
+		strategy := p.chooseJoinStrategy(j)
+		left = &JoinPlan{
+			Left:      left,
+			Right:     right,
+			JoinType:  j.Type,
+			Condition: j.On,
+			Strategy:  strategy,
+		}
+	}
+	return left, nil
+}
+
+// planScan creates a SeqScanPlan (or IndexScanPlan if an index is available).
+// Index selection is done at a coarser level; we return SeqScan here and let
+// the executor decide. Full index-push-down requires cost estimation.
+func (p *Planner) planScan(tableName, alias string) LogicalPlan {
+	return &SeqScanPlan{DB: p.currentDB, Table: tableName, Alias: alias}
+}
+
+// chooseJoinStrategy picks NESTED_LOOP by default. In the future this could
+// check whether the inner table has an index on the join-key column.
+func (p *Planner) chooseJoinStrategy(j parser.JoinClause) JoinStrategy {
+	if p.currentDB == "" {
+		return StrategyNestedLoop
+	}
+	if j.On == nil {
+		return StrategyNestedLoop
+	}
+	// Try to detect equi-join on an indexed column.
+	if col, ok := extractEquiJoinRightCol(j.On); ok {
+		tbl, err := p.catalog.GetTable(p.currentDB, j.Table)
+		if err == nil {
+			for _, idx := range tbl.Indexes {
+				if len(idx.Columns) > 0 && idx.Columns[0] == col {
+					return StrategyIndexNestedLoop
+				}
+			}
+		}
+	}
+	return StrategyNestedLoop
+}
+
+// extractEquiJoinRightCol tries to extract the right-side column name from a
+// simple equi-join condition: tbl.col = other.col (or col = col).
+func extractEquiJoinRightCol(expr parser.Expr) (string, bool) {
+	bin, ok := expr.(*parser.BinaryExpr)
+	if !ok || bin.Op != "=" {
+		return "", false
+	}
+	switch r := bin.Right.(type) {
+	case *parser.IdentExpr:
+		return r.Name, true
+	case *parser.QualifiedIdent:
+		return r.Column, true
+	}
+	return "", false
+}
+
+// planInsert creates an InsertPlan.
+func (p *Planner) planInsert(s *parser.InsertStmt) (LogicalPlan, error) {
+	pl := &InsertPlan{
+		DB:      p.currentDB,
+		Table:   s.Table,
+		Columns: s.Columns,
+		Values:  s.Values,
+	}
+	if s.SelectStmt != nil {
+		src, err := p.planSelect(s.SelectStmt)
+		if err != nil {
+			return nil, err
+		}
+		pl.From = src
+	}
+	return pl, nil
+}
+
+// planUpdate creates an UpdatePlan.
+func (p *Planner) planUpdate(s *parser.UpdateStmt) (LogicalPlan, error) {
+	var src LogicalPlan
+	src = &SeqScanPlan{DB: p.currentDB, Table: s.Table, Alias: s.Alias}
+	if s.Where != nil {
+		src = &FilterPlan{Input: src, Condition: s.Where}
+	}
+	return &UpdatePlan{
+		DB:    p.currentDB,
+		Table: s.Table,
+		Alias: s.Alias,
+		Sets:  s.Sets,
+		Input: src,
+	}, nil
+}
+
+// planDelete creates a DeletePlan.
+func (p *Planner) planDelete(s *parser.DeleteStmt) (LogicalPlan, error) {
+	var src LogicalPlan
+	src = &SeqScanPlan{DB: p.currentDB, Table: s.Table, Alias: s.Alias}
+	if s.Where != nil {
+		src = &FilterPlan{Input: src, Condition: s.Where}
+	}
+	return &DeletePlan{
+		DB:    p.currentDB,
+		Table: s.Table,
+		Alias: s.Alias,
+		Input: src,
+	}, nil
+}
+
+// planUpsert creates an UpsertPlan.
+func (p *Planner) planUpsert(s *parser.UpsertStmt) (LogicalPlan, error) {
+	return &UpsertPlan{
+		DB:             p.currentDB,
+		Table:          s.Table,
+		Columns:        s.Columns,
+		Values:         s.Values,
+		ConflictColumn: s.ConflictColumn,
+		SetClauses:     s.SetClauses,
+		DoNothing:      s.DoNothing,
+	}, nil
+}
+
+// containsAggregate returns true if any SelectExpr contains an aggregate call.
+func containsAggregate(exprs []parser.SelectExpr) bool {
+	for _, se := range exprs {
+		if exprHasAggregate(se.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHasAggregate(e parser.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch ex := e.(type) {
+	case *parser.CallExpr:
+		name := ex.Name
+		switch name {
+		case "count", "sum", "avg", "min", "max", "group_concat":
+			return true
+		}
+	case *parser.BinaryExpr:
+		return exprHasAggregate(ex.Left) || exprHasAggregate(ex.Right)
+	case *parser.UnaryExpr:
+		return exprHasAggregate(ex.Expr)
+	case *parser.CastExpr:
+		return exprHasAggregate(ex.Expr)
+	case *parser.CaseExpr:
+		for _, w := range ex.Whens {
+			if exprHasAggregate(w.Condition) || exprHasAggregate(w.Result) {
+				return true
+			}
+		}
+		return exprHasAggregate(ex.Else)
+	}
+	return false
+}
