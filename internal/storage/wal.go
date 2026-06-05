@@ -13,10 +13,10 @@ import (
 
 // WAL record type constants.
 const (
-	WALBegin     = uint8(0x01)
-	WALCommit    = uint8(0x02)
-	WALRollback  = uint8(0x03)
-	WALPageWrite = uint8(0x04)
+	WALBegin      = uint8(0x01)
+	WALCommit     = uint8(0x02)
+	WALRollback   = uint8(0x03)
+	WALPageWrite  = uint8(0x04)
 	WALCheckpoint = uint8(0x05)
 )
 

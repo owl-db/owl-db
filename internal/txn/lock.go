@@ -44,9 +44,9 @@ type rowLockEntry struct {
 // LockManager manages table-level and row-level locks for all active transactions.
 // It is a process-wide singleton.
 type LockManager struct {
-	mu          sync.Mutex
-	tableLocks  map[string]*tableLockEntry
-	rowLocks    map[LockKey]*rowLockEntry
+	mu         sync.Mutex
+	tableLocks map[string]*tableLockEntry
+	rowLocks   map[LockKey]*rowLockEntry
 }
 
 // NewLockManager creates a LockManager.

@@ -18,11 +18,11 @@ type FKAction int
 
 // FK action constants.
 const (
-	FKRestrict  FKAction = FKAction(parser.FKRestrict)
-	FKCascade   FKAction = FKAction(parser.FKCascade)
-	FKSetNull   FKAction = FKAction(parser.FKSetNull)
+	FKRestrict   FKAction = FKAction(parser.FKRestrict)
+	FKCascade    FKAction = FKAction(parser.FKCascade)
+	FKSetNull    FKAction = FKAction(parser.FKSetNull)
 	FKSetDefault FKAction = FKAction(parser.FKSetDefault)
-	FKNoAction  FKAction = FKAction(parser.FKNoAction)
+	FKNoAction   FKAction = FKAction(parser.FKNoAction)
 )
 
 // FKRef describes a foreign-key reference on a column.
@@ -67,11 +67,11 @@ const (
 
 // TableConstraint describes a table-level constraint.
 type TableConstraint struct {
-	Name    string         `json:"name,omitempty"`
-	Kind    ConstraintKind `json:"kind"`
-	Columns []string       `json:"columns,omitempty"`
-	CheckExpr string       `json:"check,omitempty"`
-	FK      *FKRef         `json:"fk,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Kind      ConstraintKind `json:"kind"`
+	Columns   []string       `json:"columns,omitempty"`
+	CheckExpr string         `json:"check,omitempty"`
+	FK        *FKRef         `json:"fk,omitempty"`
 }
 
 // IndexDef describes a table index.

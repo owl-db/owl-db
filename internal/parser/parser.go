@@ -787,7 +787,7 @@ func (p *Parser) parseDelete() (*DeleteStmt, error) {
 // ---- MERGE ----
 
 func (p *Parser) parseMerge() (*MergeStmt, error) {
-	p.advance() // MERGE
+	p.advance()                    // MERGE
 	p.consume(lexer.TokInsertInto) // INTO
 	stmt := &MergeStmt{}
 	tgt, err := p.expectIdent()

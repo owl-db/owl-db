@@ -45,7 +45,7 @@ func (*AlterUserStmt) statementNode()      {}
 
 // CreateDatabaseStmt represents CREATE DATABASE.
 type CreateDatabaseStmt struct {
-	Name     string
+	Name        string
 	IfNotExists bool
 }
 
@@ -146,12 +146,12 @@ type MergeStmt struct {
 
 // MergeWhen is a WHEN clause inside MERGE.
 type MergeWhen struct {
-	Matched         bool   // true = WHEN MATCHED, false = WHEN NOT MATCHED
-	BySource        bool   // WHEN NOT MATCHED BY SOURCE
-	Action          string // UPDATE | INSERT | DELETE
-	Sets            []SetClause
-	InsertColumns   []string
-	InsertValues    []Expr
+	Matched       bool   // true = WHEN MATCHED, false = WHEN NOT MATCHED
+	BySource      bool   // WHEN NOT MATCHED BY SOURCE
+	Action        string // UPDATE | INSERT | DELETE
+	Sets          []SetClause
+	InsertColumns []string
+	InsertValues  []Expr
 }
 
 // ---- DQL Statement ----
@@ -240,10 +240,10 @@ type ReleaseStmt struct{ Name string }
 
 // GrantStmt represents GRANT.
 type GrantStmt struct {
-	Privileges  []string
-	Object      string
-	To          string
-	WithGrant   bool
+	Privileges []string
+	Object     string
+	To         string
+	WithGrant  bool
 }
 
 // RevokeStmt represents REVOKE.
@@ -299,7 +299,7 @@ type DataTypeSpec struct {
 type FKAction int
 
 const (
-	FKRestrict  FKAction = iota
+	FKRestrict FKAction = iota
 	FKCascade
 	FKSetNull
 	FKSetDefault
@@ -388,17 +388,17 @@ type AlterDropNotNull struct{ Column string }
 type AlterAddConstraint struct{ Constraint TableConstraint }
 type AlterDropConstraint struct{ Name string }
 
-func (*AlterAddColumn) alterNode()       {}
-func (*AlterDropColumn) alterNode()      {}
-func (*AlterRenameColumn) alterNode()    {}
-func (*AlterRenameTable) alterNode()     {}
-func (*AlterColumnType) alterNode()      {}
-func (*AlterSetDefault) alterNode()      {}
-func (*AlterDropDefault) alterNode()     {}
-func (*AlterSetNotNull) alterNode()      {}
-func (*AlterDropNotNull) alterNode()     {}
-func (*AlterAddConstraint) alterNode()   {}
-func (*AlterDropConstraint) alterNode()  {}
+func (*AlterAddColumn) alterNode()      {}
+func (*AlterDropColumn) alterNode()     {}
+func (*AlterRenameColumn) alterNode()   {}
+func (*AlterRenameTable) alterNode()    {}
+func (*AlterColumnType) alterNode()     {}
+func (*AlterSetDefault) alterNode()     {}
+func (*AlterDropDefault) alterNode()    {}
+func (*AlterSetNotNull) alterNode()     {}
+func (*AlterDropNotNull) alterNode()    {}
+func (*AlterAddConstraint) alterNode()  {}
+func (*AlterDropConstraint) alterNode() {}
 
 // ---- Expression types ----
 

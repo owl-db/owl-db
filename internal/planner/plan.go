@@ -30,13 +30,13 @@ type SeqScanPlan struct {
 
 // IndexScanPlan uses a B-Tree index for a range or point lookup.
 type IndexScanPlan struct {
-	DB       string
-	Table    string
-	Alias    string
-	Column   string
-	Low      []byte
-	High     []byte
-	Filter   parser.Expr
+	DB     string
+	Table  string
+	Alias  string
+	Column string
+	Low    []byte
+	High   []byte
+	Filter parser.Expr
 }
 
 // FilterPlan applies a condition to every row from its input.
@@ -63,11 +63,11 @@ type InsertPlan struct {
 
 // UpdatePlan updates rows matching a filter.
 type UpdatePlan struct {
-	DB     string
-	Table  string
-	Alias  string
-	Sets   []parser.SetClause
-	Input  LogicalPlan
+	DB    string
+	Table string
+	Alias string
+	Sets  []parser.SetClause
+	Input LogicalPlan
 }
 
 // DeletePlan deletes rows matching a filter.
@@ -138,19 +138,19 @@ type MergePlan struct{ Stmt *parser.MergeStmt }
 
 // ---- planNode markers ----
 
-func (*SeqScanPlan) planNode()    {}
-func (*IndexScanPlan) planNode()  {}
-func (*FilterPlan) planNode()     {}
-func (*ProjectPlan) planNode()    {}
-func (*InsertPlan) planNode()     {}
-func (*UpdatePlan) planNode()     {}
-func (*DeletePlan) planNode()     {}
-func (*UpsertPlan) planNode()     {}
-func (*JoinPlan) planNode()       {}
-func (*AggregatePlan) planNode()  {}
-func (*SortPlan) planNode()       {}
-func (*LimitPlan) planNode()      {}
-func (*UnionPlan) planNode()      {}
-func (*DDLPlan) planNode()        {}
-func (*UtilityPlan) planNode()    {}
-func (*MergePlan) planNode()      {}
+func (*SeqScanPlan) planNode()   {}
+func (*IndexScanPlan) planNode() {}
+func (*FilterPlan) planNode()    {}
+func (*ProjectPlan) planNode()   {}
+func (*InsertPlan) planNode()    {}
+func (*UpdatePlan) planNode()    {}
+func (*DeletePlan) planNode()    {}
+func (*UpsertPlan) planNode()    {}
+func (*JoinPlan) planNode()      {}
+func (*AggregatePlan) planNode() {}
+func (*SortPlan) planNode()      {}
+func (*LimitPlan) planNode()     {}
+func (*UnionPlan) planNode()     {}
+func (*DDLPlan) planNode()       {}
+func (*UtilityPlan) planNode()   {}
+func (*MergePlan) planNode()     {}

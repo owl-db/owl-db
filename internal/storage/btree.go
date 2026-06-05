@@ -12,7 +12,7 @@ import (
 
 // B-Tree constants.
 const (
-	BTreeOrder    = 4          // max keys per node = 2*BTreeOrder - 1
+	BTreeOrder    = 4 // max keys per node = 2*BTreeOrder - 1
 	BTreePageSize = 4096
 	btreeNoNext   = ^uint32(0) // sentinel: no next leaf page
 )
@@ -39,8 +39,8 @@ type btNode struct {
 	isLeaf   bool
 	keys     [][]byte
 	vals     []RowPointer // only in leaf nodes
-	children []uint32    // only in internal nodes
-	next     uint32      // next leaf page (btreeNoNext = none)
+	children []uint32     // only in internal nodes
+	next     uint32       // next leaf page (btreeNoNext = none)
 }
 
 // OpenBTree opens or creates a B-Tree file at path.

@@ -64,10 +64,10 @@ func (e *owlErr) Error() string {
 	return e.msg
 }
 
-func (e *owlErr) Code() ErrorCode   { return e.code }
-func (e *owlErr) Line() int         { return e.line }
-func (e *owlErr) Col() int          { return e.col }
-func (e *owlErr) Detail() string    { return e.detail }
+func (e *owlErr) Code() ErrorCode { return e.code }
+func (e *owlErr) Line() int       { return e.line }
+func (e *owlErr) Col() int        { return e.col }
+func (e *owlErr) Detail() string  { return e.detail }
 
 // Wrap wraps an existing error with additional context.
 func Wrap(err error, context string) error {
