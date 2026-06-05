@@ -1,0 +1,292 @@
+// Command owldb is the OwlDB database server and interactive REPL.
+package main
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/hemish/owldb/internal/analyzer"
+	"github.com/hemish/owldb/internal/executor"
+	"github.com/hemish/owldb/internal/lexer"
+	"github.com/hemish/owldb/internal/parser"
+	"github.com/hemish/owldb/internal/planner"
+	"github.com/hemish/owldb/internal/repl"
+	"github.com/hemish/owldb/internal/storage"
+	"github.com/hemish/owldb/internal/types"
+)
+
+// Wire protocol message types (same as pkg/owldb/client.go).
+const (
+	msgQuery  uint16 = 0x0001
+	msgAuth   uint16 = 0x0002
+	msgPing   uint16 = 0x0003
+	msgResult uint16 = 0x0010
+	msgError  uint16 = 0x0011
+	msgAuthOK uint16 = 0x0012
+	msgPong   uint16 = 0x0013
+)
+
+func main() {
+	dataDir := flag.String("datadir", "./owldb_data", "data directory path")
+	memory := flag.Bool("memory", false, "in-memory mode, no disk writes")
+	server := flag.Bool("server", false, "start TCP server instead of REPL")
+	port := flag.Int("port", 5678, "TCP port for server mode")
+	file := flag.String("file", "", "path to .oql script file to execute")
+	user := flag.String("user", "root", "login username")
+	password := flag.String("password", "", "login password")
+	pageSize := flag.Int("pagesize", 4096, "storage page size in bytes (unused in memory mode)")
+	bufferSize := flag.Int("buffersize", 256, "buffer pool size in pages (unused in memory mode)")
+	loglevel := flag.String("loglevel", "info", "log level: debug, info, warn, error")
+	logfile := flag.String("logfile", "", "log output file path (default: stderr)")
+	flag.Parse()
+
+	// Suppress unused-variable warnings for flags not yet plumbed.
+	_ = pageSize
+	_ = bufferSize
+	_ = user
+	_ = password
+
+	setupLogging(*loglevel, *logfile)
+
+	var engine storage.StorageEngine
+	if *memory {
+		engine = storage.NewMemEngine()
+	} else {
+		if err := os.MkdirAll(*dataDir, 0o750); err != nil {
+			log.Fatalf("create data dir: %v", err)
+		}
+		var err error
+		engine, err = storage.New(*dataDir)
+		if err != nil {
+			log.Fatalf("open storage: %v", err)
+		}
+	}
+
+	if *server {
+		runServer(engine, *port)
+		return
+	}
+
+	histPath := filepath.Join(os.Getenv("HOME"), ".owldb_history")
+	r, err := repl.New(engine, histPath)
+	if err != nil {
+		log.Fatalf("create repl: %v", err)
+	}
+
+	if *file != "" {
+		f, err := os.Open(filepath.Clean(*file))
+		if err != nil {
+			log.Fatalf("open script: %v", err)
+		}
+		defer f.Close()
+		if err := r.RunScript(f); err != nil {
+			log.Fatalf("run script: %v", err)
+		}
+		return
+	}
+
+	fmt.Printf("%s\nType 'help;' or '\\version' for information.\n\n", "OwlDB 1.0.0")
+	if err := r.Run(); err != nil {
+		log.Fatalf("repl: %v", err)
+	}
+}
+
+// setupLogging configures slog based on flags.
+func setupLogging(level, path string) {
+	var w io.Writer = os.Stderr
+	if path != "" {
+		f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+		if err != nil {
+			log.Fatalf("open log file: %v", err)
+		}
+		w = f
+	}
+
+	var lvl slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: lvl})))
+}
+
+// runServer starts a TCP server on the given port.
+func runServer(engine storage.StorageEngine, port int) {
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", addr, err)
+	}
+	slog.Info("owldb tcp server listening", "addr", addr)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			slog.Error("accept error", "err", err)
+			continue
+		}
+		go handleConn(conn, engine)
+	}
+}
+
+// handleConn handles one client TCP connection.
+func handleConn(conn net.Conn, engine storage.StorageEngine) {
+	defer conn.Close()
+	remote := conn.RemoteAddr().String()
+	slog.Info("client connected", "remote", remote)
+	defer slog.Info("client disconnected", "remote", remote)
+
+	cat := engine.GetCatalog()
+	a := analyzer.New(cat, "")
+	p := planner.New(cat, "")
+	e := executor.New(engine)
+
+	// Expect AUTH as the first message.
+	msgType, payload, err := recvMsg(conn)
+	if err != nil || msgType != msgAuth {
+		sendMsg(conn, msgError, []byte("authentication required"))
+		return
+	}
+	if len(payload) < 2 {
+		sendMsg(conn, msgError, []byte("malformed auth payload"))
+		return
+	}
+	ulen := int(payload[0])
+	if 1+ulen >= len(payload) {
+		sendMsg(conn, msgError, []byte("malformed auth payload"))
+		return
+	}
+	// username and password are read but user store is not wired in yet.
+	_ = string(payload[1 : 1+ulen])
+	_ = string(payload[2+ulen:])
+	sendMsg(conn, msgAuthOK, nil)
+
+	br := bufio.NewReader(conn)
+	_ = br
+
+	for {
+		msgType, payload, err := recvMsg(conn)
+		if err != nil {
+			return
+		}
+		switch msgType {
+		case msgPing:
+			sendMsg(conn, msgPong, nil)
+
+		case msgQuery:
+			oql := string(payload)
+			result, execErr := runQuery(oql, e, a, p)
+			if execErr != nil {
+				errData, _ := json.Marshal(map[string]string{"error": execErr.Error()})
+				sendMsg(conn, msgError, errData)
+				continue
+			}
+			data, _ := json.Marshal(result)
+			sendMsg(conn, msgResult, data)
+
+		default:
+			sendMsg(conn, msgError, []byte("unknown message type"))
+		}
+	}
+}
+
+// wireResultSet is the JSON shape sent over the wire.
+type wireResultSet struct {
+	Columns      []string   `json:"columns"`
+	Rows         [][]string `json:"rows"`
+	RowsAffected int64      `json:"rows_affected"`
+}
+
+func runQuery(oql string, e *executor.Executor, a *analyzer.Analyzer, p *planner.Planner) (*wireResultSet, error) {
+	lx := lexer.New(oql)
+	tokens := lx.Tokenise()
+	pr := parser.New(tokens)
+	stmts, err := pr.ParseAll()
+	if err != nil {
+		return nil, err
+	}
+
+	var last *wireResultSet
+	for _, stmt := range stmts {
+		if err := a.Analyse(stmt); err != nil {
+			return nil, err
+		}
+		plan, err := p.Plan(stmt)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := e.Execute(plan)
+		if err != nil {
+			return nil, err
+		}
+		db := e.GetDatabase()
+		a.SetDatabase(db)
+		p.SetDatabase(db)
+
+		wr := &wireResultSet{
+			Columns:      rs.Columns,
+			RowsAffected: rs.RowsAffected,
+		}
+		for _, row := range rs.Rows {
+			strRow := make([]string, len(row))
+			for i, v := range row {
+				if v.IsNull {
+					strRow[i] = "NULL"
+				} else {
+					strRow[i] = valueToString(v)
+				}
+			}
+			wr.Rows = append(wr.Rows, strRow)
+		}
+		last = wr
+	}
+	if last == nil {
+		last = &wireResultSet{}
+	}
+	return last, nil
+}
+
+func valueToString(v types.Value) string {
+	return v.String()
+}
+
+func sendMsg(conn net.Conn, msgType uint16, payload []byte) {
+	hdr := make([]byte, 6)
+	binary.BigEndian.PutUint16(hdr[0:2], msgType)
+	binary.BigEndian.PutUint32(hdr[2:6], uint32(len(payload)))
+	conn.Write(hdr)
+	if len(payload) > 0 {
+		conn.Write(payload)
+	}
+}
+
+func recvMsg(conn net.Conn) (uint16, []byte, error) {
+	hdr := make([]byte, 6)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		return 0, nil, err
+	}
+	msgType := binary.BigEndian.Uint16(hdr[0:2])
+	length := binary.BigEndian.Uint32(hdr[2:6])
+	payload := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return msgType, payload, nil
+}
