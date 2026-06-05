@@ -1,0 +1,50 @@
+-- OwlDB sample seed data
+-- Run after schema.oql: ./owldb --memory --file testdata/seed.oql
+
+USE shop;
+
+INSERT INTO users (username, email, age, active) VALUES
+    ('alice',   'alice@example.com',   30, TRUE),
+    ('bob',     'bob@example.com',     25, TRUE),
+    ('carol',   'carol@example.com',   35, FALSE),
+    ('dave',    'dave@example.com',    28, TRUE),
+    ('eve',     'eve@example.com',     22, TRUE);
+
+INSERT INTO categories (name) VALUES
+    ('Electronics'),
+    ('Books'),
+    ('Clothing'),
+    ('Home & Garden');
+
+INSERT INTO products (category_id, name, price, stock, description) VALUES
+    (1, 'Wireless Headphones',  79.99,  50, 'Noise-cancelling over-ear headphones'),
+    (1, 'USB-C Hub',            29.99, 120, '7-in-1 multiport adapter'),
+    (1, 'Mechanical Keyboard', 119.99,  30, 'TKL layout, blue switches'),
+    (2, 'Clean Code',           34.99,  80, 'A handbook of agile software craftsmanship'),
+    (2, 'The Pragmatic Programmer', 39.99, 60, 'Your journey to mastery'),
+    (3, 'Hoodie',               44.99, 200, 'Comfortable cotton blend'),
+    (3, 'T-Shirt',              19.99, 500, '100% organic cotton'),
+    (4, 'Plant Pot',             9.99, 300, 'Ceramic 6-inch pot');
+
+INSERT INTO orders (user_id, status, total) VALUES
+    (1, 'delivered', 149.97),
+    (1, 'pending',    34.99),
+    (2, 'shipped',    49.98),
+    (4, 'pending',    19.99);
+
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES
+    (1, 1, 1,  79.99),
+    (1, 2, 1,  29.99),
+    (1, 6, 1,  44.99),
+    (2, 4, 1,  34.99),
+    (3, 7, 1,  19.99),
+    (3, 8, 3,   9.99),
+    (4, 7, 1,  19.99);
+
+PRINT 'Seed data loaded successfully.';
+PRINT '';
+
+-- Verify data.
+SELECT 'Users: ' AS label, COUNT(*) AS total FROM users;
+SELECT 'Products: ' AS label, COUNT(*) AS total FROM products;
+SELECT 'Orders: ' AS label, COUNT(*) AS total FROM orders;

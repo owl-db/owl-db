@@ -1325,6 +1325,16 @@ func (e *Executor) resolveIdent(name string, row map[string]types.Value, cols []
 			}
 		}
 	}
+	// For EXCLUDED.col (UPSERT pseudo-table), look up just the column part.
+	if dot := strings.Index(lower, "."); dot >= 0 {
+		colPart := lower[dot+1:]
+		if v, ok := row[colPart]; ok {
+			return v, nil
+		}
+		if v, ok := row[name[dot+1:]]; ok {
+			return v, nil
+		}
+	}
 	// Return null for unknown identifiers rather than erroring — allows SELECT * to work.
 	return types.NullValue(), nil
 }

@@ -2073,6 +2073,14 @@ func (p *Parser) parsePrimary() (Expr, error) {
 	// Type keywords used as identifiers (e.g. column named "type")
 	if isNonReservedKeyword(tok.Type) {
 		p.advance()
+		if p.check(lexer.TokDot) {
+			p.advance()
+			col, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &QualifiedIdent{Table: tok.Literal, Column: col}, nil
+		}
 		if p.check(lexer.TokLParen) {
 			return p.parseCall(tok.Literal)
 		}
