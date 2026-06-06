@@ -45,7 +45,8 @@ func (p *Planner) Plan(stmt parser.Statement) (LogicalPlan, error) {
 		*parser.GrantStmt, *parser.RevokeStmt,
 		*parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
 		*parser.SavepointStmt, *parser.ReleaseStmt,
-		*parser.CreateViewStmt, *parser.DropViewStmt:
+		*parser.CreateViewStmt, *parser.DropViewStmt,
+		*parser.PrepareStmt, *parser.ExecuteStmt, *parser.DeallocateStmt:
 		return &DDLPlan{Stmt: s}, nil
 	case *parser.UseStmt, *parser.ShowStmt, *parser.DescribeStmt,
 		*parser.PrintStmt, *parser.VacuumStmt:

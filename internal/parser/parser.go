@@ -12,8 +12,9 @@ import (
 
 // Parser converts a token stream into an AST.
 type Parser struct {
-	tokens []lexer.Token
-	pos    int
+	tokens     []lexer.Token
+	pos        int
+	paramCount int // incremented for each ? encountered
 }
 
 // New creates a Parser from a token slice.
@@ -216,6 +217,12 @@ func (p *Parser) parseStatement() (Statement, error) {
 		return p.parseExplain()
 	case lexer.TokWith:
 		return p.parseWithSelect()
+	case lexer.TokPrepare:
+		return p.parsePrepare()
+	case lexer.TokExecute:
+		return p.parseExecute()
+	case lexer.TokDeallocate:
+		return p.parseDeallocate()
 	}
 	return nil, p.errorf(tok, "unexpected token %q", tok.Literal)
 }
@@ -228,6 +235,59 @@ func (p *Parser) parseExplain() (*ExplainStmt, error) {
 		return nil, err
 	}
 	return &ExplainStmt{Analyze: analyze, Statement: inner}, nil
+}
+
+func (p *Parser) parsePrepare() (*PrepareStmt, error) {
+	p.advance() // PREPARE
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	if !p.checkLiteral("as") {
+		return nil, p.errorf(p.peek(), "expected AS after prepare name")
+	}
+	p.advance() // AS
+	inner, err := p.parseStatement()
+	if err != nil {
+		return nil, err
+	}
+	return &PrepareStmt{Name: name, Query: inner}, nil
+}
+
+func (p *Parser) parseExecute() (*ExecuteStmt, error) {
+	p.advance() // EXECUTE
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &ExecuteStmt{Name: name}
+	if p.check(lexer.TokLParen) {
+		p.advance()
+		if !p.check(lexer.TokRParen) {
+			params, err := p.parseExprList()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Params = params
+		}
+		if _, err := p.expect(lexer.TokRParen); err != nil {
+			return nil, err
+		}
+	}
+	return stmt, nil
+}
+
+func (p *Parser) parseDeallocate() (*DeallocateStmt, error) {
+	p.advance() // DEALLOCATE
+	// Optional PREPARE keyword.
+	if p.checkLiteral("prepare") {
+		p.advance()
+	}
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	return &DeallocateStmt{Name: name}, nil
 }
 
 // parseWithSelect parses WITH [RECURSIVE] cte [(cols)] AS (...), ... SELECT ...
@@ -2197,6 +2257,11 @@ func (p *Parser) parsePrimary() (Expr, error) {
 	case lexer.TokCase:
 		return p.parseCase()
 
+	case lexer.TokParam:
+		p.advance()
+		p.paramCount++
+		return &ParamExpr{Index: p.paramCount}, nil
+
 	case lexer.TokCast:
 		return p.parseCast()
 
@@ -2537,7 +2602,8 @@ func isNonReservedKeyword(tt lexer.TokenType) bool {
 		lexer.TokMatched, lexer.TokReferences, lexer.TokRecursive,
 		lexer.TokReturning, lexer.TokExplain, lexer.TokAnalyze,
 		lexer.TokOver, lexer.TokPartition, lexer.TokRows,
-		lexer.TokRange, lexer.TokUnbounded, lexer.TokPreceding, lexer.TokFollowing:
+		lexer.TokRange, lexer.TokUnbounded, lexer.TokPreceding, lexer.TokFollowing,
+		lexer.TokPrepare, lexer.TokExecute, lexer.TokDeallocate:
 		return true
 	}
 	return false

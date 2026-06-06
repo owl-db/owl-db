@@ -909,6 +909,47 @@ func TestHashJoinNoMatch(t *testing.T) {
 	}
 }
 
+// ---- Prepared statement tests ----
+
+func TestPrepareAndExecute(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE items (id INT, name VARCHAR(100));")
+	db.exec_(t, "INSERT INTO items (id, name) VALUES (1, 'apple'), (2, 'banana'), (3, 'cherry');")
+	db.exec_(t, "PREPARE q AS SELECT name FROM items WHERE id = ?;")
+	rs := db.exec_(t, "EXECUTE q(2);")
+	if len(rs.Rows) != 1 || rs.Rows[0][0].StrVal != "banana" {
+		t.Fatalf("expected row with 'banana', got %v", rs.Rows)
+	}
+}
+
+func TestPrepareMultipleParams(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (a INT, b INT);")
+	db.exec_(t, "INSERT INTO t (a, b) VALUES (1, 10), (2, 20), (3, 30);")
+	db.exec_(t, "PREPARE q AS SELECT a FROM t WHERE a > ? AND b < ?;")
+	rs := db.exec_(t, "EXECUTE q(1, 25);")
+	if len(rs.Rows) != 1 || rs.Rows[0][0].IntVal != 2 {
+		t.Fatalf("expected row with a=2, got %v", rs.Rows)
+	}
+}
+
+func TestDeallocate(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	db.exec_(t, "PREPARE q AS SELECT id FROM t;")
+	db.exec_(t, "DEALLOCATE q;")
+	_, err := db.tryExec("EXECUTE q;")
+	if err == nil {
+		t.Fatal("expected error after deallocate")
+	}
+}
+
 // ---- View tests ----
 
 func TestCreateAndQueryView(t *testing.T) {

@@ -43,7 +43,8 @@ type Executor struct {
 	currentTxn  *txn.Transaction
 	userStore   *auth.UserStore
 	currentUser string
-	cteRefs     map[string]*ResultSet // working sets for recursive CTE execution
+	cteRefs     map[string]*ResultSet            // working sets for recursive CTE execution
+	prepared    map[string]parser.Statement     // PREPARE name → statement
 }
 
 // New creates an Executor without transaction or auth support.
@@ -52,6 +53,7 @@ func New(engine storage.StorageEngine) *Executor {
 		engine:    engine,
 		catalog:   engine.GetCatalog(),
 		functions: make(map[string]ScalarFunc),
+		prepared:  make(map[string]parser.Statement),
 	}
 	e.registerBuiltins()
 	return e
@@ -65,6 +67,7 @@ func NewWithTxn(engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *t
 		functions: make(map[string]ScalarFunc),
 		txnMgr:    txnMgr,
 		lockMgr:   lockMgr,
+		prepared:  make(map[string]parser.Statement),
 	}
 	e.registerBuiltins()
 	return e
@@ -338,6 +341,12 @@ func (e *Executor) executeDDL(stmt parser.Statement) (*ResultSet, error) {
 		return e.execCreateView(s)
 	case *parser.DropViewStmt:
 		return e.execDropView(s)
+	case *parser.PrepareStmt:
+		return e.execPrepare(s)
+	case *parser.ExecuteStmt:
+		return e.execExecuteStmt(s)
+	case *parser.DeallocateStmt:
+		return e.execDeallocate(s)
 	default:
 		return nil, oerr.New(oerr.ErrInternal, 0, 0,
 			fmt.Sprintf("unknown DDL statement %T", stmt), "")
@@ -370,6 +379,104 @@ func (e *Executor) execDropView(s *parser.DropViewStmt) (*ResultSet, error) {
 		return &ResultSet{}, nil
 	}
 	return &ResultSet{}, err
+}
+
+// ---- Prepared statements ----
+
+func (e *Executor) execPrepare(s *parser.PrepareStmt) (*ResultSet, error) {
+	e.prepared[s.Name] = s.Query
+	return &ResultSet{}, nil
+}
+
+func (e *Executor) execExecuteStmt(s *parser.ExecuteStmt) (*ResultSet, error) {
+	stmt, ok := e.prepared[s.Name]
+	if !ok {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0,
+			fmt.Sprintf("prepared statement %q not found", s.Name), "")
+	}
+	// Evaluate parameter expressions.
+	params := make([]types.Value, len(s.Params))
+	for i, pe := range s.Params {
+		v, err := e.evalExpr(pe, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		params[i] = v
+	}
+	// Substitute ? placeholders and re-plan + execute.
+	substituted := substituteParams(stmt, params)
+	pl, err := planner.New(e.catalog, e.currentDB).Plan(substituted)
+	if err != nil {
+		return nil, err
+	}
+	return e.execute(pl)
+}
+
+func (e *Executor) execDeallocate(s *parser.DeallocateStmt) (*ResultSet, error) {
+	if _, ok := e.prepared[s.Name]; !ok {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0,
+			fmt.Sprintf("prepared statement %q not found", s.Name), "")
+	}
+	delete(e.prepared, s.Name)
+	return &ResultSet{}, nil
+}
+
+// substituteParams replaces all ParamExpr nodes in stmt with the supplied values.
+func substituteParams(stmt parser.Statement, params []types.Value) parser.Statement {
+	switch s := stmt.(type) {
+	case *parser.SelectStmt:
+		cp := *s
+		cp.Where = subExpr(s.Where, params)
+		return &cp
+	case *parser.InsertStmt:
+		cp := *s
+		for i, row := range cp.Values {
+			newRow := make([]parser.Expr, len(row))
+			for j, e := range row {
+				newRow[j] = subExpr(e, params)
+			}
+			cp.Values[i] = newRow
+		}
+		return &cp
+	case *parser.UpdateStmt:
+		cp := *s
+		cp.Where = subExpr(s.Where, params)
+		for i, set := range cp.Sets {
+			cp.Sets[i] = parser.SetClause{Column: set.Column, Value: subExpr(set.Value, params)}
+		}
+		return &cp
+	case *parser.DeleteStmt:
+		cp := *s
+		cp.Where = subExpr(s.Where, params)
+		return &cp
+	}
+	return stmt
+}
+
+func subExpr(e parser.Expr, params []types.Value) parser.Expr {
+	if e == nil {
+		return nil
+	}
+	switch ex := e.(type) {
+	case *parser.ParamExpr:
+		if ex.Index >= 1 && ex.Index <= len(params) {
+			return &parser.LiteralExpr{Value: params[ex.Index-1]}
+		}
+		return e
+	case *parser.BinaryExpr:
+		return &parser.BinaryExpr{Left: subExpr(ex.Left, params), Op: ex.Op, Right: subExpr(ex.Right, params)}
+	case *parser.UnaryExpr:
+		return &parser.UnaryExpr{Op: ex.Op, Expr: subExpr(ex.Expr, params)}
+	case *parser.InExpr:
+		newList := make([]parser.Expr, len(ex.List))
+		for i, item := range ex.List {
+			newList[i] = subExpr(item, params)
+		}
+		return &parser.InExpr{Expr: subExpr(ex.Expr, params), List: newList, IsNot: ex.IsNot}
+	case *parser.BetweenExpr:
+		return &parser.BetweenExpr{Expr: subExpr(ex.Expr, params), Low: subExpr(ex.Low, params), High: subExpr(ex.High, params), IsNot: ex.IsNot}
+	}
+	return e
 }
 
 func (e *Executor) execCreateDatabase(s *parser.CreateDatabaseStmt) (*ResultSet, error) {

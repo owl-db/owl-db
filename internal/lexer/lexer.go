@@ -146,6 +146,9 @@ func (l *Lexer) NextToken() Token {
 		return Token{Type: TokIllegal, Literal: "|", Line: line, Col: col}
 	}
 
+	if ch == '?' {
+		return Token{Type: TokParam, Literal: "?", Line: line, Col: col}
+	}
 	return Token{Type: TokIllegal, Literal: string(ch), Line: line, Col: col}
 }
 

@@ -48,12 +48,39 @@ func (*AlterUserStmt) statementNode()      {}
 func (*ExplainStmt) statementNode()        {}
 func (*CreateViewStmt) statementNode()     {}
 func (*DropViewStmt) statementNode()       {}
+func (*PrepareStmt) statementNode()        {}
+func (*ExecuteStmt) statementNode()        {}
+func (*DeallocateStmt) statementNode()     {}
 
 // ExplainStmt represents EXPLAIN [ANALYZE] <statement>.
 type ExplainStmt struct {
 	Analyze   bool
 	Statement Statement
 }
+
+// PrepareStmt represents PREPARE name AS <statement>.
+type PrepareStmt struct {
+	Name  string
+	Query Statement
+}
+
+// ExecuteStmt represents EXECUTE name [(params...)].
+type ExecuteStmt struct {
+	Name   string
+	Params []Expr
+}
+
+// DeallocateStmt represents DEALLOCATE [PREPARE] name.
+type DeallocateStmt struct {
+	Name string
+}
+
+// ParamExpr represents a ? parameter placeholder.
+type ParamExpr struct {
+	Index int // 1-based
+}
+
+func (*ParamExpr) exprNode() {}
 
 // CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS select.
 type CreateViewStmt struct {

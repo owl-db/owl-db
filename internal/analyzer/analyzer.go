@@ -58,7 +58,8 @@ func (a *Analyzer) Analyse(stmt parser.Statement) error {
 		*parser.GrantStmt, *parser.RevokeStmt,
 		*parser.CreateUserStmt, *parser.DropUserStmt, *parser.AlterUserStmt,
 		*parser.MergeStmt,
-		*parser.CreateViewStmt, *parser.DropViewStmt:
+		*parser.CreateViewStmt, *parser.DropViewStmt,
+		*parser.PrepareStmt, *parser.ExecuteStmt, *parser.DeallocateStmt:
 		return nil
 	default:
 		return nil

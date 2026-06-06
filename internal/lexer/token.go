@@ -140,6 +140,12 @@ const (
 	TokAnalyze
 	TokRecursive
 
+	// Prepared statement tokens
+	TokPrepare
+	TokExecute
+	TokDeallocate
+	TokParam // ? placeholder
+
 	// Window function tokens
 	TokOver
 	TokPartition
@@ -341,6 +347,9 @@ var keywords = map[string]TokenType{
 	"explain":   TokExplain,
 	"analyze":   TokAnalyze,
 	"recursive":   TokRecursive,
+	"prepare":     TokPrepare,
+	"execute":     TokExecute,
+	"deallocate":  TokDeallocate,
 	"over":        TokOver,
 	"partition":   TokPartition,
 	"rows":        TokRows,
