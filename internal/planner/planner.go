@@ -152,27 +152,27 @@ func (p *Planner) planScan(tableName, alias string) LogicalPlan {
 	return &SeqScanPlan{DB: p.currentDB, Table: tableName, Alias: alias}
 }
 
-// chooseJoinStrategy picks NESTED_LOOP by default. In the future this could
-// check whether the inner table has an index on the join-key column.
+// chooseJoinStrategy selects the best join algorithm.
+// Priority: IndexNestedLoop (index available) > HashJoin (equi-join) > NestedLoop.
 func (p *Planner) chooseJoinStrategy(j parser.JoinClause) JoinStrategy {
-	if p.currentDB == "" {
+	if p.currentDB == "" || j.On == nil {
 		return StrategyNestedLoop
 	}
-	if j.On == nil {
+	rightCol, isEqui := extractEquiJoinRightCol(j.On)
+	if !isEqui {
 		return StrategyNestedLoop
 	}
-	// Try to detect equi-join on an indexed column.
-	if col, ok := extractEquiJoinRightCol(j.On); ok {
-		tbl, err := p.catalog.GetTable(p.currentDB, j.Table)
-		if err == nil {
-			for _, idx := range tbl.Indexes {
-				if len(idx.Columns) > 0 && idx.Columns[0] == col {
-					return StrategyIndexNestedLoop
-				}
+	// Prefer index nested loop when an index exists on the right column.
+	tbl, err := p.catalog.GetTable(p.currentDB, j.Table)
+	if err == nil {
+		for _, idx := range tbl.Indexes {
+			if len(idx.Columns) > 0 && idx.Columns[0] == rightCol {
+				return StrategyIndexNestedLoop
 			}
 		}
 	}
-	return StrategyNestedLoop
+	// Equi-join without an index: hash join beats nested loop.
+	return StrategyHashJoin
 }
 
 // extractEquiJoinRightCol tries to extract the right-side column name from a

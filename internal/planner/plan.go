@@ -16,6 +16,8 @@ const (
 	StrategyNestedLoop JoinStrategy = iota
 	// StrategyIndexNestedLoop uses a B-Tree index on the inner table.
 	StrategyIndexNestedLoop
+	// StrategyHashJoin uses a build/probe hash table for equi-joins (O(n+m)).
+	StrategyHashJoin
 )
 
 // ---- Plan node types ----

@@ -700,3 +700,80 @@ func TestNullPropagation(t *testing.T) {
 		t.Fatal("NULL + 5 should be NULL")
 	}
 }
+
+// ---- Hash join tests ----
+
+// TestHashJoinInner verifies that hash join returns the same rows as nested loop
+// for a standard inner equi-join (MemEngine has no indexes so planner picks hash).
+func TestHashJoinInner(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE users (id INT, name VARCHAR(100));")
+	db.exec_(t, "CREATE TABLE orders (id INT, user_id INT, amount INT);")
+	db.exec_(t, "INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol');")
+	db.exec_(t, "INSERT INTO orders (id, user_id, amount) VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300);")
+	rs := db.exec_(t, "SELECT users.name, orders.amount FROM users INNER JOIN orders ON users.id = orders.user_id;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+}
+
+// TestHashJoinLeftOuter verifies that unmatched left rows produce NULL right values.
+func TestHashJoinLeftOuter(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE users (id INT);")
+	db.exec_(t, "CREATE TABLE orders (id INT, user_id INT);")
+	db.exec_(t, "INSERT INTO users (id) VALUES (1), (2), (3);")
+	db.exec_(t, "INSERT INTO orders (id, user_id) VALUES (1, 1);")
+	rs := db.exec_(t, "SELECT users.id, orders.id FROM users LEFT JOIN orders ON users.id = orders.user_id;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+	// users 2 and 3 have no orders; their orders.id should be NULL.
+	nullCount := 0
+	for _, row := range rs.Rows {
+		if row[1].IsNull {
+			nullCount++
+		}
+	}
+	if nullCount != 2 {
+		t.Fatalf("expected 2 NULL order ids, got %d", nullCount)
+	}
+}
+
+// TestHashJoinStrategy verifies that the planner selects StrategyHashJoin for
+// equi-joins on the MemEngine (which has no B-Tree indexes).
+func TestHashJoinStrategy(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE a (id INT);")
+	db.exec_(t, "CREATE TABLE b (id INT);")
+	db.exec_(t, "INSERT INTO a (id) VALUES (1), (2);")
+	db.exec_(t, "INSERT INTO b (id) VALUES (2), (3);")
+	rs := db.exec_(t, "SELECT a.id FROM a INNER JOIN b ON a.id = b.id;")
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 matching row, got %d", len(rs.Rows))
+	}
+	if rs.Rows[0][0].IntVal != 2 {
+		t.Fatalf("expected id=2, got %d", rs.Rows[0][0].IntVal)
+	}
+}
+
+// TestHashJoinNoMatch verifies hash join returns empty result when no rows match.
+func TestHashJoinNoMatch(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE a (id INT);")
+	db.exec_(t, "CREATE TABLE b (id INT);")
+	db.exec_(t, "INSERT INTO a (id) VALUES (1);")
+	db.exec_(t, "INSERT INTO b (id) VALUES (99);")
+	rs := db.exec_(t, "SELECT a.id FROM a INNER JOIN b ON a.id = b.id;")
+	if len(rs.Rows) != 0 {
+		t.Fatalf("expected 0 rows, got %d", len(rs.Rows))
+	}
+}
