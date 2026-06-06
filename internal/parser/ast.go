@@ -1,7 +1,12 @@
 // Package parser builds an AST from an OQL token stream.
 package parser
 
-import "github.com/hemish/owldb/internal/types"
+import (
+	"strconv"
+	"strings"
+
+	"github.com/hemish/owldb/internal/types"
+)
 
 // Statement is the top-level interface for all OQL statements.
 type Statement interface{ statementNode() }
@@ -106,22 +111,25 @@ type InsertStmt struct {
 	Columns    []string
 	Values     [][]Expr
 	SelectStmt *SelectStmt
+	Returning  []SelectExpr
 }
 
 // UpdateStmt represents UPDATE.
 type UpdateStmt struct {
-	Table string
-	Alias string
-	Sets  []SetClause
-	Where Expr
-	From  *FromClause // for UPDATE ... FROM ... JOIN
+	Table     string
+	Alias     string
+	Sets      []SetClause
+	Where     Expr
+	From      *FromClause // for UPDATE ... FROM ... JOIN
+	Returning []SelectExpr
 }
 
 // DeleteStmt represents DELETE FROM.
 type DeleteStmt struct {
-	Table string
-	Alias string
-	Where Expr
+	Table     string
+	Alias     string
+	Where     Expr
+	Returning []SelectExpr
 }
 
 // UpsertStmt represents UPSERT INTO.
@@ -512,3 +520,120 @@ type JsonAccessExpr struct {
 
 // StarExpr represents the bare * wildcard.
 type StarExpr struct{}
+
+// SprintExpr renders expr back to an OQL source string.
+// Used to serialise CHECK constraint expressions for storage.
+func SprintExpr(e Expr) string {
+	if e == nil {
+		return ""
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		switch n.Value.Kind {
+		case types.KindNull:
+			return "NULL"
+		case types.KindBool:
+			if n.Value.IntVal != 0 {
+				return "TRUE"
+			}
+			return "FALSE"
+		case types.KindInt:
+			return strconv.FormatInt(n.Value.IntVal, 10)
+		case types.KindFloat:
+			return strconv.FormatFloat(n.Value.FltVal, 'g', -1, 64)
+		case types.KindString:
+			return "'" + strings.ReplaceAll(n.Value.StrVal, "'", "''") + "'"
+		}
+		return n.Value.String()
+	case *IdentExpr:
+		return n.Name
+	case *QualifiedIdent:
+		return n.Table + "." + n.Column
+	case *BinaryExpr:
+		return "(" + SprintExpr(n.Left) + " " + n.Op + " " + SprintExpr(n.Right) + ")"
+	case *UnaryExpr:
+		return n.Op + SprintExpr(n.Expr)
+	case *IsNullExpr:
+		if n.IsNot {
+			return SprintExpr(n.Expr) + " IS NOT NULL"
+		}
+		return SprintExpr(n.Expr) + " IS NULL"
+	case *BetweenExpr:
+		not := ""
+		if n.IsNot {
+			not = " NOT"
+		}
+		return SprintExpr(n.Expr) + not + " BETWEEN " + SprintExpr(n.Low) + " AND " + SprintExpr(n.High)
+	case *LikeExpr:
+		not := ""
+		if n.IsNot {
+			not = " NOT"
+		}
+		return SprintExpr(n.Expr) + not + " LIKE " + SprintExpr(n.Pattern)
+	case *InExpr:
+		not := ""
+		if n.IsNot {
+			not = " NOT"
+		}
+		parts := make([]string, len(n.List))
+		for i, item := range n.List {
+			parts[i] = SprintExpr(item)
+		}
+		return SprintExpr(n.Expr) + not + " IN (" + strings.Join(parts, ", ") + ")"
+	case *CallExpr:
+		if n.Star {
+			return n.Name + "(*)"
+		}
+		args := make([]string, len(n.Args))
+		for i, a := range n.Args {
+			args[i] = SprintExpr(a)
+		}
+		dist := ""
+		if n.Distinct {
+			dist = "DISTINCT "
+		}
+		return n.Name + "(" + dist + strings.Join(args, ", ") + ")"
+	case *CastExpr:
+		return "CAST(" + SprintExpr(n.Expr) + " AS " + dataTypeName(n.TypeSpec.Type) + ")"
+	case *StarExpr:
+		return "*"
+	}
+	return ""
+}
+
+// dataTypeName returns the OQL keyword for a DataType.
+func dataTypeName(dt types.DataType) string {
+	switch dt {
+	case types.TypeInt:
+		return "INT"
+	case types.TypeSmallInt:
+		return "SMALLINT"
+	case types.TypeFloat:
+		return "FLOAT"
+	case types.TypeDecimal:
+		return "DECIMAL"
+	case types.TypeBool:
+		return "BOOL"
+	case types.TypeChar:
+		return "CHAR"
+	case types.TypeVarchar:
+		return "VARCHAR"
+	case types.TypeText:
+		return "TEXT"
+	case types.TypeBlob:
+		return "BLOB"
+	case types.TypeDate:
+		return "DATE"
+	case types.TypeTime:
+		return "TIME"
+	case types.TypeDatetime:
+		return "DATETIME"
+	case types.TypeTimestamp:
+		return "TIMESTAMP"
+	case types.TypeUUID:
+		return "UUID"
+	case types.TypeJSON:
+		return "JSON"
+	}
+	return "TEXT"
+}

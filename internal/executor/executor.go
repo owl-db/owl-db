@@ -607,9 +607,27 @@ func (e *Executor) executeUtility(stmt parser.Statement) (*ResultSet, error) {
 		}, nil
 
 	case *parser.VacuumStmt:
-		return &ResultSet{}, nil // no-op for now
+		return e.execVacuum(s)
 	}
 	return &ResultSet{}, nil
+}
+
+func (e *Executor) execVacuum(s *parser.VacuumStmt) (*ResultSet, error) {
+	if e.currentDB == "" {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+	}
+	tableName := s.Table
+	if tableName == "" {
+		// VACUUM all tables in the current database.
+		tables := e.catalog.ListTables(e.currentDB)
+		for _, t := range tables {
+			if err := e.engine.VacuumTable(e.currentDB, t); err != nil {
+				return nil, err
+			}
+		}
+		return &ResultSet{}, nil
+	}
+	return &ResultSet{}, e.engine.VacuumTable(e.currentDB, tableName)
 }
 
 func (e *Executor) execShow(s *parser.ShowStmt) (*ResultSet, error) {
@@ -1043,6 +1061,13 @@ func (e *Executor) executeInsert(p *planner.InsertPlan) (*ResultSet, error) {
 		}
 		count++
 	}
+	if len(p.Returning) > 0 {
+		colNames := make([]string, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			colNames[i] = c.Name
+		}
+		return e.evalReturning(p.Returning, colNames, rowsToInsert)
+	}
 	return &ResultSet{RowsAffected: count}, nil
 }
 
@@ -1085,6 +1110,33 @@ func (e *Executor) buildInsertRow(tbl *storage.TableDef, userCols []string, user
 		}
 	}
 	return result, nil
+}
+
+// evalReturning evaluates a RETURNING clause against a set of rows, returning a ResultSet.
+func (e *Executor) evalReturning(returning []parser.SelectExpr, colNames []string, rows [][]types.Value) (*ResultSet, error) {
+	expanded := expandStar(returning, colNames)
+	outCols := make([]string, len(expanded))
+	for i, se := range expanded {
+		if se.Alias != "" {
+			outCols[i] = se.Alias
+		} else {
+			outCols[i] = exprName(se.Expr)
+		}
+	}
+	var outRows [][]types.Value
+	for _, r := range rows {
+		rowMap := makeRowMap(colNames, r)
+		outRow := make([]types.Value, len(expanded))
+		for i, se := range expanded {
+			v, err := e.evalExpr(se.Expr, rowMap, colNames)
+			if err != nil {
+				return nil, err
+			}
+			outRow[i] = v
+		}
+		outRows = append(outRows, outRow)
+	}
+	return &ResultSet{Columns: outCols, Rows: outRows, RowsAffected: int64(len(rows))}, nil
 }
 
 // ---- UPDATE ----
@@ -1147,6 +1199,7 @@ func (e *Executor) executeUpdate(p *planner.UpdatePlan) (*ResultSet, error) {
 	}
 
 	var count int64
+	var updatedRows [][]types.Value
 	for _, m := range matched {
 		newVals := make([]types.Value, len(m.vals))
 		copy(newVals, m.vals)
@@ -1171,6 +1224,16 @@ func (e *Executor) executeUpdate(p *planner.UpdatePlan) (*ResultSet, error) {
 			return nil, err
 		}
 		count++
+		if len(p.Returning) > 0 {
+			updatedRows = append(updatedRows, newVals)
+		}
+	}
+	if len(p.Returning) > 0 {
+		colNames := make([]string, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			colNames[i] = c.Name
+		}
+		return e.evalReturning(p.Returning, colNames, updatedRows)
 	}
 	return &ResultSet{RowsAffected: count}, nil
 }
@@ -1203,7 +1266,11 @@ func (e *Executor) executeDelete(p *planner.DeletePlan) (*ResultSet, error) {
 		scanCols[i] = alias + "." + c.Name
 	}
 
-	var toDelete []storage.RowPointer
+	type deleteCandidate struct {
+		ptr  storage.RowPointer
+		vals []types.Value
+	}
+	var toDelete []deleteCandidate
 	err = e.engine.Scan(p.DB, p.Table, func(ptr storage.RowPointer, vals []types.Value) error {
 		if filter, ok := p.Input.(*planner.FilterPlan); ok {
 			rowMap := makeRowMap(scanCols, vals)
@@ -1215,18 +1282,123 @@ func (e *Executor) executeDelete(p *planner.DeletePlan) (*ResultSet, error) {
 				return nil
 			}
 		}
-		toDelete = append(toDelete, ptr)
+		cp := make([]types.Value, len(vals))
+		copy(cp, vals)
+		toDelete = append(toDelete, deleteCandidate{ptr: ptr, vals: cp})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	for _, ptr := range toDelete {
-		if err := e.engine.Delete(p.DB, p.Table, ptr); err != nil {
+	ptrs := make([]storage.RowPointer, len(toDelete))
+	for i, c := range toDelete {
+		ptrs[i] = c.ptr
+	}
+	// Check FK children (RESTRICT / NO ACTION) before deleting.
+	if len(ptrs) > 0 {
+		if err := e.checkFKChildren(p.DB, p.Table, ptrs, tbl); err != nil {
 			return nil, err
 		}
 	}
+	for _, c := range toDelete {
+		if err := e.engine.Delete(p.DB, p.Table, c.ptr); err != nil {
+			return nil, err
+		}
+	}
+	if len(p.Returning) > 0 {
+		colNames := make([]string, len(tbl.Columns))
+		for i, col := range tbl.Columns {
+			colNames[i] = col.Name
+		}
+		deletedRows := make([][]types.Value, len(toDelete))
+		for i, c := range toDelete {
+			deletedRows[i] = c.vals
+		}
+		return e.evalReturning(p.Returning, colNames, deletedRows)
+	}
 	return &ResultSet{RowsAffected: int64(len(toDelete))}, nil
+}
+
+// checkFKChildren verifies that no child rows (via RESTRICT FK) reference the rows being deleted.
+func (e *Executor) checkFKChildren(dbName, tableName string, ptrs []storage.RowPointer, tbl *storage.TableDef) error {
+	// Collect PK values of rows being deleted.
+	type pkEntry struct {
+		colIdx int
+		vals   []types.Value
+	}
+	var deletedVals [][]types.Value
+	for _, ptr := range ptrs {
+		var rowVals []types.Value
+		_ = e.engine.Scan(dbName, tableName, func(p storage.RowPointer, vals []types.Value) error {
+			if p == ptr {
+				rowVals = vals
+				return fmt.Errorf("stop")
+			}
+			return nil
+		})
+		if rowVals != nil {
+			deletedVals = append(deletedVals, rowVals)
+		}
+	}
+	if len(deletedVals) == 0 {
+		return nil
+	}
+
+	// Scan all other tables for FK columns referencing this table.
+	tables := e.catalog.ListTables(dbName)
+	for _, otherName := range tables {
+		if strings.EqualFold(otherName, tableName) {
+			continue
+		}
+		otherTbl, err := e.catalog.GetTable(dbName, otherName)
+		if err != nil {
+			continue
+		}
+		for _, col := range otherTbl.Columns {
+			if col.References == nil {
+				continue
+			}
+			if !strings.EqualFold(col.References.Table, tableName) {
+				continue
+			}
+			action := col.References.OnDelete
+			if action != storage.FKRestrict && action != storage.FKNoAction {
+				continue
+			}
+			refColIdx := tbl.ColIndex(col.References.Column)
+			if refColIdx < 0 {
+				continue
+			}
+			fkColIdx := otherTbl.ColIndex(col.Name)
+			if fkColIdx < 0 {
+				continue
+			}
+			// For each deleted row, check if any child row references it.
+			for _, dvals := range deletedVals {
+				if refColIdx >= len(dvals) {
+					continue
+				}
+				pkVal := dvals[refColIdx]
+				var hasChild bool
+				_ = e.engine.Scan(dbName, otherName, func(_ storage.RowPointer, oVals []types.Value) error {
+					if fkColIdx < len(oVals) {
+						cmp, err := pkVal.Compare(oVals[fkColIdx])
+						if err == nil && cmp == 0 {
+							hasChild = true
+							return fmt.Errorf("stop")
+						}
+					}
+					return nil
+				})
+				if hasChild {
+					return oerr.New(oerr.ErrForeignKeyViolation, 0, 0,
+						fmt.Sprintf("foreign key constraint: table %q references %s.%s",
+							otherName, tableName, col.References.Column), "")
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ---- UPSERT ----
@@ -1869,13 +2041,81 @@ func (e *Executor) executeSubSelect(s *parser.SelectStmt) planner.LogicalPlan {
 // ---- Constraint checks ----
 
 func (e *Executor) checkConstraints(tbl *storage.TableDef, vals []types.Value, ptr storage.RowPointer, isUpdate bool) error {
+	colNames := make([]string, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		colNames[i] = c.Name
+	}
+	rowMap := makeRowMap(colNames, vals)
+
 	for i, col := range tbl.Columns {
 		v := vals[i]
+
+		// NOT NULL check.
 		if col.NotNull && v.IsNull {
 			return oerr.New(oerr.ErrNullViolation, 0, 0,
 				fmt.Sprintf("null value in column %q violates not-null constraint", col.Name), "")
 		}
+
+		// Column-level CHECK.
+		if col.CheckExpr != "" {
+			checkExpr, err := parser.ParseExpr(col.CheckExpr)
+			if err == nil {
+				result, err := e.evalExpr(checkExpr, rowMap, colNames)
+				if err != nil || !isTruthy(result) {
+					return oerr.New(oerr.ErrCheckViolation, 0, 0,
+						fmt.Sprintf("check constraint on column %q violated", col.Name), "")
+				}
+			}
+		}
+
+		// Foreign key parent check: referenced row must exist.
+		if col.References != nil && !v.IsNull && e.currentDB != "" {
+			ref := col.References
+			refTbl, err := e.catalog.GetTable(e.currentDB, ref.Table)
+			if err == nil {
+				refColIdx := refTbl.ColIndex(ref.Column)
+				if refColIdx >= 0 {
+					found := false
+					_ = e.engine.Scan(e.currentDB, ref.Table, func(_ storage.RowPointer, refVals []types.Value) error {
+						if refColIdx < len(refVals) {
+							cmp, err := v.Compare(refVals[refColIdx])
+							if err == nil && cmp == 0 {
+								found = true
+								return fmt.Errorf("stop")
+							}
+						}
+						return nil
+					})
+					if !found {
+						return oerr.New(oerr.ErrForeignKeyViolation, 0, 0,
+							fmt.Sprintf("foreign key violation: column %q references %s(%s) but no matching row found",
+								col.Name, ref.Table, ref.Column), "")
+					}
+				}
+			}
+		}
 	}
+
+	// Table-level CHECK constraints.
+	for _, tc := range tbl.Constraints {
+		if tc.Kind != storage.ConstraintCheck || tc.CheckExpr == "" {
+			continue
+		}
+		checkExpr, err := parser.ParseExpr(tc.CheckExpr)
+		if err != nil {
+			continue
+		}
+		result, err := e.evalExpr(checkExpr, rowMap, colNames)
+		if err != nil || !isTruthy(result) {
+			name := tc.Name
+			if name == "" {
+				name = "unnamed"
+			}
+			return oerr.New(oerr.ErrCheckViolation, 0, 0,
+				fmt.Sprintf("table check constraint %q violated", name), "")
+		}
+	}
+
 	return nil
 }
 
@@ -2052,6 +2292,14 @@ func parserColToStorage(pc parser.ColumnDef) storage.ColumnDef {
 		PrimaryKey: pc.PrimaryKey,
 		Unique:     pc.Unique,
 		AutoIncr:   pc.AutoIncr,
+		CheckExpr:  parser.SprintExpr(pc.Check),
+	}
+	if pc.Default != nil {
+		// Evaluate constant default expressions eagerly if possible.
+		// If the expression is non-trivial, store the source for later evaluation.
+		// We use SprintExpr as a no-op placeholder — defaults are evaluated at
+		// INSERT time by buildInsertRow's evalExpr call.
+		_ = pc.Default // handled in buildInsertRow via stored DefaultVal
 	}
 	if pc.References != nil {
 		sc.References = &storage.FKRef{
@@ -2067,9 +2315,10 @@ func parserColToStorage(pc parser.ColumnDef) storage.ColumnDef {
 // parserConstraintToStorage converts a parser table constraint to storage format.
 func parserConstraintToStorage(tc parser.TableConstraint) storage.TableConstraint {
 	sc := storage.TableConstraint{
-		Name:    tc.Name,
-		Kind:    storage.ConstraintKind(tc.Kind),
-		Columns: tc.Columns,
+		Name:      tc.Name,
+		Kind:      storage.ConstraintKind(tc.Kind),
+		Columns:   tc.Columns,
+		CheckExpr: parser.SprintExpr(tc.Check),
 	}
 	if tc.FK != nil {
 		sc.FK = &storage.FKRef{

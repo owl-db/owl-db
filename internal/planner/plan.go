@@ -56,28 +56,31 @@ type ProjectPlan struct {
 
 // InsertPlan inserts rows into a table.
 type InsertPlan struct {
-	DB      string
-	Table   string
-	Columns []string
-	Values  [][]parser.Expr
-	From    LogicalPlan // non-nil for INSERT ... SELECT
+	DB        string
+	Table     string
+	Columns   []string
+	Values    [][]parser.Expr
+	From      LogicalPlan // non-nil for INSERT ... SELECT
+	Returning []parser.SelectExpr
 }
 
 // UpdatePlan updates rows matching a filter.
 type UpdatePlan struct {
-	DB    string
-	Table string
-	Alias string
-	Sets  []parser.SetClause
-	Input LogicalPlan
+	DB        string
+	Table     string
+	Alias     string
+	Sets      []parser.SetClause
+	Input     LogicalPlan
+	Returning []parser.SelectExpr
 }
 
 // DeletePlan deletes rows matching a filter.
 type DeletePlan struct {
-	DB    string
-	Table string
-	Alias string
-	Input LogicalPlan
+	DB        string
+	Table     string
+	Alias     string
+	Input     LogicalPlan
+	Returning []parser.SelectExpr
 }
 
 // UpsertPlan performs an INSERT-or-UPDATE.

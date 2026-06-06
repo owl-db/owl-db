@@ -701,6 +701,74 @@ func TestNullPropagation(t *testing.T) {
 	}
 }
 
+// ---- RETURNING tests ----
+
+func TestInsertReturning(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT AUTOINCR PRIMARY KEY, name VARCHAR(100));")
+	rs := db.exec_(t, "INSERT INTO t (name) VALUES ('Alice') RETURNING id, name;")
+	if len(rs.Columns) != 2 {
+		t.Fatalf("expected 2 columns, got %d", len(rs.Columns))
+	}
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(rs.Rows))
+	}
+	if rs.Rows[0][0].IntVal != 1 {
+		t.Fatalf("expected auto-incremented id=1, got %d", rs.Rows[0][0].IntVal)
+	}
+	if rs.Rows[0][1].StrVal != "Alice" {
+		t.Fatalf("expected name='Alice', got %q", rs.Rows[0][1].StrVal)
+	}
+}
+
+func TestUpdateReturning(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT, val INT);")
+	db.exec_(t, "INSERT INTO t (id, val) VALUES (1, 10), (2, 20);")
+	rs := db.exec_(t, "UPDATE t SET val = val + 1 WHERE id = 1 RETURNING id, val;")
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(rs.Rows))
+	}
+	if rs.Rows[0][1].IntVal != 11 {
+		t.Fatalf("expected updated val=11, got %d", rs.Rows[0][1].IntVal)
+	}
+}
+
+func TestDeleteReturning(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT, name VARCHAR(50));")
+	db.exec_(t, "INSERT INTO t (id, name) VALUES (1, 'Alice'), (2, 'Bob');")
+	rs := db.exec_(t, "DELETE FROM t WHERE id = 2 RETURNING id, name;")
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 deleted row returned, got %d", len(rs.Rows))
+	}
+	if rs.Rows[0][1].StrVal != "Bob" {
+		t.Fatalf("expected deleted name='Bob', got %q", rs.Rows[0][1].StrVal)
+	}
+	// Verify the row is gone.
+	remaining := db.exec_(t, "SELECT * FROM t;")
+	if len(remaining.Rows) != 1 {
+		t.Fatalf("expected 1 remaining row, got %d", len(remaining.Rows))
+	}
+}
+
+func TestReturningNoRows(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	rs := db.exec_(t, "DELETE FROM t WHERE id = 99 RETURNING id;")
+	if len(rs.Rows) != 0 {
+		t.Fatalf("expected 0 rows when nothing matched, got %d", len(rs.Rows))
+	}
+}
+
 // ---- Hash join tests ----
 
 // TestHashJoinInner verifies that hash join returns the same rows as nested loop

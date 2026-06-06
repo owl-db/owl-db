@@ -194,10 +194,11 @@ func extractEquiJoinRightCol(expr parser.Expr) (string, bool) {
 // planInsert creates an InsertPlan.
 func (p *Planner) planInsert(s *parser.InsertStmt) (LogicalPlan, error) {
 	pl := &InsertPlan{
-		DB:      p.currentDB,
-		Table:   s.Table,
-		Columns: s.Columns,
-		Values:  s.Values,
+		DB:        p.currentDB,
+		Table:     s.Table,
+		Columns:   s.Columns,
+		Values:    s.Values,
+		Returning: s.Returning,
 	}
 	if s.SelectStmt != nil {
 		src, err := p.planSelect(s.SelectStmt)
@@ -217,11 +218,12 @@ func (p *Planner) planUpdate(s *parser.UpdateStmt) (LogicalPlan, error) {
 		src = &FilterPlan{Input: src, Condition: s.Where}
 	}
 	return &UpdatePlan{
-		DB:    p.currentDB,
-		Table: s.Table,
-		Alias: s.Alias,
-		Sets:  s.Sets,
-		Input: src,
+		DB:        p.currentDB,
+		Table:     s.Table,
+		Alias:     s.Alias,
+		Sets:      s.Sets,
+		Input:     src,
+		Returning: s.Returning,
 	}, nil
 }
 
@@ -233,10 +235,11 @@ func (p *Planner) planDelete(s *parser.DeleteStmt) (LogicalPlan, error) {
 		src = &FilterPlan{Input: src, Condition: s.Where}
 	}
 	return &DeletePlan{
-		DB:    p.currentDB,
-		Table: s.Table,
-		Alias: s.Alias,
-		Input: src,
+		DB:        p.currentDB,
+		Table:     s.Table,
+		Alias:     s.Alias,
+		Input:     src,
+		Returning: s.Returning,
 	}, nil
 }
 

@@ -44,6 +44,15 @@ func (p *Parser) ParseAll() ([]Statement, error) {
 	return stmts, nil
 }
 
+// ParseExpr parses a single OQL expression from src.
+// Useful for evaluating stored CHECK constraint strings at runtime.
+func ParseExpr(src string) (Expr, error) {
+	lx := lexer.New(src)
+	tokens := lx.Tokenise()
+	p := New(tokens)
+	return p.parseExpr()
+}
+
 func (p *Parser) skipSemicolons() {
 	for p.peek().Type == lexer.TokSemicolon {
 		p.advance()
@@ -194,6 +203,10 @@ func (p *Parser) parseStatement() (Statement, error) {
 		return &PrintStmt{Message: msg}, nil
 	case lexer.TokVacuum:
 		p.advance()
+		// Accept optional TABLE keyword: VACUUM [TABLE] [tablename]
+		if p.check(lexer.TokTable) {
+			p.advance()
+		}
 		var tbl string
 		if p.check(lexer.TokIdent) {
 			tbl = p.advance().Literal
@@ -578,6 +591,13 @@ func (p *Parser) parseInsert() (*InsertStmt, error) {
 	} else {
 		return nil, p.errorf(p.peek(), "expected VALUES or SELECT after INSERT")
 	}
+	if p.check(lexer.TokReturning) {
+		p.advance()
+		stmt.Returning, err = p.parseSelectList()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return stmt, nil
 }
 
@@ -723,6 +743,14 @@ func (p *Parser) parseUpdate() (*UpdateStmt, error) {
 		}
 		stmt.Where = cond
 	}
+	if p.check(lexer.TokReturning) {
+		p.advance()
+		var err error
+		stmt.Returning, err = p.parseSelectList()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return stmt, nil
 }
 
@@ -780,6 +808,14 @@ func (p *Parser) parseDelete() (*DeleteStmt, error) {
 			return nil, err
 		}
 		stmt.Where = cond
+	}
+	if p.check(lexer.TokReturning) {
+		p.advance()
+		var err error
+		stmt.Returning, err = p.parseSelectList()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return stmt, nil
 }

@@ -141,6 +141,12 @@ func (r *REPL) Run() error {
 	}
 }
 
+// RunQuery executes a single OQL query string and prints the result.
+// The input should include a trailing semicolon.
+func (r *REPL) RunQuery(input string) {
+	r.runQuery(input)
+}
+
 // RunScript executes a multi-statement OQL script from a reader.
 func (r *REPL) RunScript(src io.Reader) error {
 	data, err := io.ReadAll(src)
@@ -199,11 +205,23 @@ func (r *REPL) printResult(stmt interface{}, rs *executor.ResultSet) {
 		if !r.timing {
 			rs.Timing = 0
 		}
-		PrintDML(r.out, "INSERT", rs)
+		if len(rs.Columns) > 0 {
+			PrintResultSet(r.out, rs)
+		} else {
+			PrintDML(r.out, "INSERT", rs)
+		}
 	case *parser.UpdateStmt:
-		PrintDML(r.out, "UPDATE", rs)
+		if len(rs.Columns) > 0 {
+			PrintResultSet(r.out, rs)
+		} else {
+			PrintDML(r.out, "UPDATE", rs)
+		}
 	case *parser.DeleteStmt:
-		PrintDML(r.out, "DELETE", rs)
+		if len(rs.Columns) > 0 {
+			PrintResultSet(r.out, rs)
+		} else {
+			PrintDML(r.out, "DELETE", rs)
+		}
 	case *parser.UpsertStmt:
 		PrintDML(r.out, "UPSERT", rs)
 	case *parser.CreateTableStmt:
