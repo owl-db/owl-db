@@ -46,6 +46,12 @@ func (p *Planner) Plan(stmt parser.Statement) (LogicalPlan, error) {
 	case *parser.UseStmt, *parser.ShowStmt, *parser.DescribeStmt,
 		*parser.PrintStmt, *parser.VacuumStmt:
 		return &UtilityPlan{Stmt: s}, nil
+	case *parser.ExplainStmt:
+		inner, err := p.Plan(s.Statement)
+		if err != nil {
+			return nil, err
+		}
+		return &ExplainPlan{Input: inner, Analyze: s.Analyze}, nil
 	default:
 		return &UtilityPlan{Stmt: stmt}, nil
 	}

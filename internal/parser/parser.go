@@ -212,8 +212,20 @@ func (p *Parser) parseStatement() (Statement, error) {
 			tbl = p.advance().Literal
 		}
 		return &VacuumStmt{Table: tbl}, nil
+	case lexer.TokExplain:
+		return p.parseExplain()
 	}
 	return nil, p.errorf(tok, "unexpected token %q", tok.Literal)
+}
+
+func (p *Parser) parseExplain() (*ExplainStmt, error) {
+	p.advance() // EXPLAIN
+	analyze := p.consume(lexer.TokAnalyze)
+	inner, err := p.parseStatement()
+	if err != nil {
+		return nil, err
+	}
+	return &ExplainStmt{Analyze: analyze, Statement: inner}, nil
 }
 
 // ---- SELECT ----

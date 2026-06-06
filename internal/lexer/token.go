@@ -136,6 +136,8 @@ const (
 	TokPrint
 	TokVacuum
 	TokReturning
+	TokExplain
+	TokAnalyze
 
 	// Type keywords
 	TokIntType
@@ -325,6 +327,8 @@ var keywords = map[string]TokenType{
 	"print":     TokPrint,
 	"vacuum":    TokVacuum,
 	"returning": TokReturning,
+	"explain":   TokExplain,
+	"analyze":   TokAnalyze,
 	"databases": TokIdent,
 	"tables":    TokIdent,
 	"indexes":   TokIdent,

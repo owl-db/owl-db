@@ -45,6 +45,13 @@ func (*VacuumStmt) statementNode()         {}
 func (*CreateUserStmt) statementNode()     {}
 func (*DropUserStmt) statementNode()       {}
 func (*AlterUserStmt) statementNode()      {}
+func (*ExplainStmt) statementNode()        {}
+
+// ExplainStmt represents EXPLAIN [ANALYZE] <statement>.
+type ExplainStmt struct {
+	Analyze   bool
+	Statement Statement
+}
 
 // ---- DDL Statements ----
 

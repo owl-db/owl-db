@@ -47,6 +47,8 @@ func (a *Analyzer) Analyse(stmt parser.Statement) error {
 		return a.analyseCreateIndex(s)
 	case *parser.DropIndexStmt:
 		return nil // name existence checked at execute time
+	case *parser.ExplainStmt:
+		return a.Analyse(s.Statement)
 	case *parser.CreateDatabaseStmt, *parser.DropDatabaseStmt,
 		*parser.DropTableStmt, *parser.TruncateTableStmt,
 		*parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,

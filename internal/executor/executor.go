@@ -147,10 +147,32 @@ func (e *Executor) execute(plan planner.LogicalPlan) (*ResultSet, error) {
 		return e.executeFilter(p)
 	case *planner.JoinPlan:
 		return e.executeJoin(p)
+	case *planner.ExplainPlan:
+		return e.executeExplain(p)
 	default:
 		return nil, oerr.New(oerr.ErrInternal, 0, 0,
 			fmt.Sprintf("unknown plan node type %T", plan), "")
 	}
+}
+
+// ---- EXPLAIN ----
+
+func (e *Executor) executeExplain(p *planner.ExplainPlan) (*ResultSet, error) {
+	planText := planner.FormatPlan(p.Input)
+	if p.Analyze {
+		start := time.Now()
+		_, err := e.execute(p.Input)
+		elapsed := time.Since(start)
+		if err != nil {
+			planText += fmt.Sprintf("\nExecution error: %v", err)
+		} else {
+			planText += fmt.Sprintf("\nExecution time: %v", elapsed)
+		}
+	}
+	return &ResultSet{
+		Columns: []string{"QUERY PLAN"},
+		Rows:    [][]types.Value{{types.StringValue(planText)}},
+	}, nil
 }
 
 // ---- DDL ----

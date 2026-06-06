@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/hemish/owldb/internal/analyzer"
@@ -698,6 +699,55 @@ func TestNullPropagation(t *testing.T) {
 	rs := db.exec_(t, "SELECT a + b FROM t;")
 	if !rs.Rows[0][0].IsNull {
 		t.Fatal("NULL + 5 should be NULL")
+	}
+}
+
+// ---- EXPLAIN tests ----
+
+func TestExplainSelect(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE users (id INT, name VARCHAR(100));")
+	rs := db.exec_(t, "EXPLAIN SELECT * FROM users WHERE id > 1;")
+	if len(rs.Columns) != 1 || rs.Columns[0] != "QUERY PLAN" {
+		t.Fatalf("expected single 'QUERY PLAN' column, got %v", rs.Columns)
+	}
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(rs.Rows))
+	}
+	plan := rs.Rows[0][0].StrVal
+	if !strings.Contains(plan, "SeqScanPlan") {
+		t.Fatalf("expected SeqScanPlan in output, got: %s", plan)
+	}
+	if !strings.Contains(plan, "FilterPlan") {
+		t.Fatalf("expected FilterPlan in output, got: %s", plan)
+	}
+}
+
+func TestExplainAnalyze(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	db.exec_(t, "INSERT INTO t (id) VALUES (1), (2);")
+	rs := db.exec_(t, "EXPLAIN ANALYZE SELECT * FROM t;")
+	plan := rs.Rows[0][0].StrVal
+	if !strings.Contains(plan, "Execution time") {
+		t.Fatalf("EXPLAIN ANALYZE should include execution time, got: %s", plan)
+	}
+}
+
+func TestExplainJoin(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE a (id INT);")
+	db.exec_(t, "CREATE TABLE b (id INT);")
+	rs := db.exec_(t, "EXPLAIN SELECT a.id FROM a INNER JOIN b ON a.id = b.id;")
+	plan := rs.Rows[0][0].StrVal
+	if !strings.Contains(plan, "JoinPlan") {
+		t.Fatalf("expected JoinPlan in output, got: %s", plan)
 	}
 }
 

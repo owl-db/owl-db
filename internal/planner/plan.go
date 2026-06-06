@@ -141,6 +141,12 @@ type UtilityPlan struct{ Stmt parser.Statement }
 // MergePlan wraps a MERGE statement.
 type MergePlan struct{ Stmt *parser.MergeStmt }
 
+// ExplainPlan prints the query plan instead of executing it.
+type ExplainPlan struct {
+	Input   LogicalPlan
+	Analyze bool
+}
+
 // ---- planNode markers ----
 
 func (*SeqScanPlan) planNode()   {}
@@ -159,3 +165,4 @@ func (*UnionPlan) planNode()     {}
 func (*DDLPlan) planNode()       {}
 func (*UtilityPlan) planNode()   {}
 func (*MergePlan) planNode()     {}
+func (*ExplainPlan) planNode()   {}
