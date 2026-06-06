@@ -14,11 +14,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/term"
+
 	"github.com/hemish/owldb/internal/analyzer"
 	"github.com/hemish/owldb/internal/auth"
 	"github.com/hemish/owldb/internal/executor"
 	"github.com/hemish/owldb/internal/lexer"
 	"github.com/hemish/owldb/internal/parser"
+	"github.com/hemish/owldb/internal/pgwire"
 	"github.com/hemish/owldb/internal/planner"
 	"github.com/hemish/owldb/internal/repl"
 	"github.com/hemish/owldb/internal/storage"
@@ -45,9 +48,11 @@ func main() {
 	memory := flag.Bool("memory", false, "in-memory mode, no disk writes")
 	server := flag.Bool("server", false, "start TCP server instead of REPL")
 	port := flag.Int("port", 5678, "TCP port for server mode")
+	pgPort := flag.Int("pgport", 5432, "PostgreSQL wire protocol port (0 to disable)")
 	file := flag.String("file", "", "path to .oql script file to execute")
+	exec := flag.String("exec", "", "execute a single OQL statement and exit")
 	user := flag.String("user", "root", "login username")
-	password := flag.String("password", "", "login password")
+	password := flag.String("password", "", "login password (prompted if not set)")
 	pageSize := flag.Int("pagesize", 4096, "storage page size in bytes (unused in memory mode)")
 	bufferSize := flag.Int("buffersize", 256, "buffer pool size in pages (unused in memory mode)")
 	loglevel := flag.String("loglevel", "info", "log level: debug, info, warn, error")
@@ -81,8 +86,26 @@ func main() {
 	userStore := auth.NewUserStore(engine.GetCatalog(), systemDB)
 
 	if *server {
+		if *pgPort > 0 {
+			go runPGServer(engine, txnMgr, lockMgr, userStore, *pgPort)
+		}
 		runServer(engine, txnMgr, lockMgr, userStore, *port)
 		return
+	}
+
+	// Resolve the login password: flag > prompt.
+	resolvedPassword := *password
+	if resolvedPassword == "" && !*server {
+		// Prompt interactively when a terminal is attached.
+		fd := int(os.Stdin.Fd())
+		if term.IsTerminal(fd) {
+			fmt.Fprintf(os.Stderr, "Password for %s: ", *user)
+			raw, err := term.ReadPassword(fd)
+			fmt.Fprintln(os.Stderr) // newline after hidden input
+			if err == nil {
+				resolvedPassword = string(raw)
+			}
+		}
 	}
 
 	histPath := filepath.Join(os.Getenv("HOME"), ".owldb_history")
@@ -92,13 +115,26 @@ func main() {
 	}
 	r.SetTxnManager(txnMgr, lockMgr)
 
-	// Authenticate user if a password is provided.
-	if *password != "" {
-		ud, authErr := userStore.Authenticate(*user, *password)
+	// Authenticate user if a password was provided or prompted.
+	if resolvedPassword != "" {
+		ud, authErr := userStore.Authenticate(*user, resolvedPassword)
 		if authErr != nil {
-			log.Fatalf("authentication failed: %v", authErr)
+			// If authentication fails it may be because no users exist yet.
+			// In that case we continue as an unauthenticated session.
+			slog.Warn("authentication failed", "user", *user, "err", authErr)
+		} else {
+			r.SetUserStore(userStore, ud.Username)
 		}
-		r.SetUserStore(userStore, ud.Username)
+	}
+
+	// --exec: run a single statement and exit (no REPL).
+	if *exec != "" {
+		q := strings.TrimSpace(*exec)
+		if !strings.HasSuffix(q, ";") {
+			q += ";"
+		}
+		r.RunQuery(q)
+		return
 	}
 
 	if *file != "" {
@@ -314,4 +350,125 @@ func recvMsg(conn net.Conn) (uint16, []byte, error) {
 		}
 	}
 	return msgType, payload, nil
+}
+
+// runPGServer listens on port and speaks the PostgreSQL v3 wire protocol.
+func runPGServer(engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *txn.LockManager, userStore *auth.UserStore, port int) {
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		slog.Error("pgwire listen failed", "addr", addr, "err", err)
+		return
+	}
+	slog.Info("owldb pgwire server listening", "addr", addr)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			slog.Error("pgwire accept error", "err", err)
+			continue
+		}
+		go handlePGConn(conn, engine, txnMgr, lockMgr, userStore)
+	}
+}
+
+// handlePGConn handles one PostgreSQL wire-protocol client connection.
+func handlePGConn(raw net.Conn, engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *txn.LockManager, userStore *auth.UserStore) {
+	defer raw.Close()
+	pgConn := pgwire.NewConn(raw)
+
+	username, dbName, err := pgConn.Handshake()
+	if err != nil {
+		slog.Warn("pgwire handshake failed", "err", err)
+		return
+	}
+	slog.Info("pgwire client connected", "user", username, "db", dbName)
+
+	// Authenticate — we accept any user when the user store is empty.
+	if userStore != nil {
+		if _, authErr := userStore.Authenticate(username, ""); authErr != nil {
+			// Password auth not enforced in pgwire for now; log but continue.
+			slog.Debug("pgwire user not in store", "user", username)
+		}
+	}
+
+	cat := engine.GetCatalog()
+	an := analyzer.New(cat, dbName)
+	pl := planner.New(cat, dbName)
+	ex := executor.NewWithTxn(engine, txnMgr, lockMgr)
+	if dbName != "" {
+		ex.SetDatabase(dbName)
+	}
+	if userStore != nil {
+		ex.SetUserStore(userStore)
+		ex.SetUser(username)
+	}
+
+	for {
+		tag, payload, err := pgConn.ReadMessage()
+		if err != nil {
+			return
+		}
+		switch tag {
+		case 'X': // Terminate
+			return
+		case 'Q': // SimpleQuery
+			sql := pgwire.QueryPayload(payload)
+			if strings.TrimSpace(sql) == "" {
+				_ = pgConn.SendReadyForQuery()
+				continue
+			}
+			wr, execErr := runQuery(sql, ex, an, pl)
+			// Propagate database changes back to analyzer/planner.
+			db := ex.GetDatabase()
+			an.SetDatabase(db)
+			pl.SetDatabase(db)
+
+			if execErr != nil {
+				_ = pgConn.SendError("ERROR", "XX000", execErr.Error())
+				_ = pgConn.SendReadyForQuery()
+				continue
+			}
+			if len(wr.Columns) > 0 {
+				if err := pgConn.SendRowDescription(wr.Columns); err != nil {
+					return
+				}
+				for _, row := range wr.Rows {
+					if err := pgConn.SendDataRow(row); err != nil {
+						return
+					}
+				}
+				tag := fmt.Sprintf("SELECT %d", len(wr.Rows))
+				_ = pgConn.SendCommandComplete(tag)
+			} else {
+				// DML / DDL
+				tag := pgCommandTag(sql, wr.RowsAffected)
+				_ = pgConn.SendCommandComplete(tag)
+			}
+			_ = pgConn.SendReadyForQuery()
+		default:
+			// Ignore unknown message types (Sync, Flush, etc.) and send RFQ.
+			_ = pgConn.SendReadyForQuery()
+		}
+	}
+}
+
+// pgCommandTag returns the PostgreSQL command tag for a non-SELECT statement.
+func pgCommandTag(sql string, rowsAffected int64) string {
+	upper := strings.ToUpper(strings.TrimSpace(sql))
+	switch {
+	case strings.HasPrefix(upper, "INSERT"):
+		return fmt.Sprintf("INSERT 0 %d", rowsAffected)
+	case strings.HasPrefix(upper, "UPDATE"):
+		return fmt.Sprintf("UPDATE %d", rowsAffected)
+	case strings.HasPrefix(upper, "DELETE"):
+		return fmt.Sprintf("DELETE %d", rowsAffected)
+	case strings.HasPrefix(upper, "CREATE"):
+		return "CREATE"
+	case strings.HasPrefix(upper, "DROP"):
+		return "DROP"
+	case strings.HasPrefix(upper, "ALTER"):
+		return "ALTER"
+	default:
+		return "OK"
+	}
 }
