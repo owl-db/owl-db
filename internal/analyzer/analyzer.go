@@ -67,7 +67,12 @@ func (a *Analyzer) Analyse(stmt parser.Statement) error {
 // ---- SELECT ----
 
 func (a *Analyzer) analyseSelect(s *parser.SelectStmt) error {
-	scope, err := a.buildScope(s.From)
+	// Collect CTE names so they don't fail the table-existence check.
+	cteNames := make(map[string]bool, len(s.CTEs))
+	for _, cte := range s.CTEs {
+		cteNames[cte.Name] = true
+	}
+	scope, err := a.buildScopeWithCTEs(s.From, cteNames)
 	if err != nil {
 		return err
 	}
@@ -122,6 +127,11 @@ type scope map[string]types.DataType
 
 // buildScope constructs a scope from a FROM clause.
 func (a *Analyzer) buildScope(from *parser.FromClause) (scope, error) {
+	return a.buildScopeWithCTEs(from, nil)
+}
+
+// buildScopeWithCTEs is like buildScope but treats cteNames as valid tables.
+func (a *Analyzer) buildScopeWithCTEs(from *parser.FromClause, cteNames map[string]bool) (scope, error) {
 	sc := make(scope)
 	if from == nil {
 		return sc, nil
@@ -130,11 +140,15 @@ func (a *Analyzer) buildScope(from *parser.FromClause) (scope, error) {
 		// derived table — accept all columns (we can't resolve them without execution)
 		return sc, nil
 	}
+	if cteNames[from.Table] {
+		// CTE: no catalog entry; accept any column reference from it.
+		return sc, nil
+	}
 	if err := a.addTableToScope(sc, from.Table, from.Alias); err != nil {
 		return nil, err
 	}
 	for _, j := range from.Joins {
-		if j.Derived != nil {
+		if j.Derived != nil || cteNames[j.Table] {
 			continue
 		}
 		if err := a.addTableToScope(sc, j.Table, j.Alias); err != nil {

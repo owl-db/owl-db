@@ -1,6 +1,8 @@
 package planner
 
 import (
+	"fmt"
+
 	"github.com/hemish/owldb/internal/parser"
 	"github.com/hemish/owldb/internal/storage"
 )
@@ -59,10 +61,58 @@ func (p *Planner) Plan(stmt parser.Statement) (LogicalPlan, error) {
 
 // planSelect builds a plan for a SELECT statement.
 func (p *Planner) planSelect(s *parser.SelectStmt) (LogicalPlan, error) {
+	return p.planSelectWithCTEs(s, nil)
+}
+
+func (p *Planner) planSelectWithCTEs(s *parser.SelectStmt, inherited map[string]LogicalPlan) (LogicalPlan, error) {
+	// Build the CTE map for this scope.
+	ctes := make(map[string]LogicalPlan)
+	for k, v := range inherited {
+		ctes[k] = v
+	}
+	for _, cte := range s.CTEs {
+		if cte.Recursive {
+			// Split the CTE query at its UNION boundary into base + step.
+			if len(cte.Query.Unions) == 0 {
+				return nil, fmt.Errorf("recursive CTE %q must contain UNION", cte.Name)
+			}
+			// Base: the non-recursive part (cte.Query without its Unions).
+			baseStmt := *cte.Query
+			baseStmt.Unions = nil
+			base, err := p.planSelectWithCTEs(&baseStmt, ctes)
+			if err != nil {
+				return nil, err
+			}
+			// Step: the recursive part, with the CTE name substituted by a sentinel.
+			stepCTEs := make(map[string]LogicalPlan)
+			for k, v := range ctes {
+				stepCTEs[k] = v
+			}
+			stepCTEs[cte.Name] = &CTEScanPlan{Name: cte.Name}
+			step, err := p.planSelectWithCTEs(cte.Query.Unions[0].Query, stepCTEs)
+			if err != nil {
+				return nil, err
+			}
+			all := cte.Query.Unions[0].All
+			ctes[cte.Name] = &RecursiveCTEPlan{
+				Name: cte.Name,
+				Base: base,
+				Step: step,
+				All:  all,
+			}
+		} else {
+			inner, err := p.planSelectWithCTEs(cte.Query, ctes)
+			if err != nil {
+				return nil, err
+			}
+			ctes[cte.Name] = inner
+		}
+	}
+
 	// Build the scan / join source.
 	var plan LogicalPlan
 	if s.From != nil {
-		src, err := p.planFrom(s.From)
+		src, err := p.planFromWithCTEs(s.From, ctes)
 		if err != nil {
 			return nil, err
 		}
@@ -105,7 +155,7 @@ func (p *Planner) planSelect(s *parser.SelectStmt) (LogicalPlan, error) {
 
 	// UNION / INTERSECT / EXCEPT.
 	for _, u := range s.Unions {
-		right, err := p.planSelect(u.Query)
+		right, err := p.planSelectWithCTEs(u.Query, ctes)
 		if err != nil {
 			return nil, err
 		}
@@ -115,15 +165,17 @@ func (p *Planner) planSelect(s *parser.SelectStmt) (LogicalPlan, error) {
 	return plan, nil
 }
 
-// planFrom turns a FROM clause into a scan or join plan.
-func (p *Planner) planFrom(from *parser.FromClause) (LogicalPlan, error) {
+// planFromWithCTEs turns a FROM clause into a scan or join plan, resolving CTE names.
+func (p *Planner) planFromWithCTEs(from *parser.FromClause, ctes map[string]LogicalPlan) (LogicalPlan, error) {
 	var left LogicalPlan
 	if from.Derived != nil {
-		inner, err := p.planSelect(from.Derived)
+		inner, err := p.planSelectWithCTEs(from.Derived, ctes)
 		if err != nil {
 			return nil, err
 		}
 		left = inner
+	} else if cte, ok := ctes[from.Table]; ok {
+		left = cte
 	} else {
 		left = p.planScan(from.Table, from.Alias)
 	}
@@ -131,11 +183,13 @@ func (p *Planner) planFrom(from *parser.FromClause) (LogicalPlan, error) {
 	for _, j := range from.Joins {
 		var right LogicalPlan
 		if j.Derived != nil {
-			inner, err := p.planSelect(j.Derived)
+			inner, err := p.planSelectWithCTEs(j.Derived, ctes)
 			if err != nil {
 				return nil, err
 			}
 			right = inner
+		} else if cte, ok := ctes[j.Table]; ok {
+			right = cte
 		} else {
 			right = p.planScan(j.Table, j.Alias)
 		}

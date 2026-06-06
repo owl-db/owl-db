@@ -147,6 +147,20 @@ type ExplainPlan struct {
 	Analyze bool
 }
 
+// CTEScanPlan is a sentinel that at runtime resolves to the named CTE's result.
+type CTEScanPlan struct {
+	Name  string
+	Alias string
+}
+
+// RecursiveCTEPlan runs fixed-point iteration for WITH RECURSIVE.
+type RecursiveCTEPlan struct {
+	Name string
+	Base LogicalPlan // non-recursive base
+	Step LogicalPlan // recursive step (references CTEScanPlan sentinel)
+	All  bool        // UNION ALL (true) or UNION (false, dedup)
+}
+
 // ---- planNode markers ----
 
 func (*SeqScanPlan) planNode()   {}
@@ -164,5 +178,7 @@ func (*LimitPlan) planNode()     {}
 func (*UnionPlan) planNode()     {}
 func (*DDLPlan) planNode()       {}
 func (*UtilityPlan) planNode()   {}
-func (*MergePlan) planNode()     {}
-func (*ExplainPlan) planNode()   {}
+func (*MergePlan) planNode()       {}
+func (*ExplainPlan) planNode()     {}
+func (*CTEScanPlan) planNode()     {}
+func (*RecursiveCTEPlan) planNode() {}

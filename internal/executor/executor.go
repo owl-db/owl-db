@@ -43,6 +43,7 @@ type Executor struct {
 	currentTxn  *txn.Transaction
 	userStore   *auth.UserStore
 	currentUser string
+	cteRefs     map[string]*ResultSet // working sets for recursive CTE execution
 }
 
 // New creates an Executor without transaction or auth support.
@@ -149,6 +150,10 @@ func (e *Executor) execute(plan planner.LogicalPlan) (*ResultSet, error) {
 		return e.executeJoin(p)
 	case *planner.ExplainPlan:
 		return e.executeExplain(p)
+	case *planner.CTEScanPlan:
+		return e.executeCTEScan(p)
+	case *planner.RecursiveCTEPlan:
+		return e.executeRecursiveCTE(p)
 	default:
 		return nil, oerr.New(oerr.ErrInternal, 0, 0,
 			fmt.Sprintf("unknown plan node type %T", plan), "")
@@ -173,6 +178,109 @@ func (e *Executor) executeExplain(p *planner.ExplainPlan) (*ResultSet, error) {
 		Columns: []string{"QUERY PLAN"},
 		Rows:    [][]types.Value{{types.StringValue(planText)}},
 	}, nil
+}
+
+// ---- CTEs ----
+
+func (e *Executor) executeCTEScan(p *planner.CTEScanPlan) (*ResultSet, error) {
+	if e.cteRefs != nil {
+		if rs, ok := e.cteRefs[p.Name]; ok {
+			// Return a copy so the caller can't mutate the working set.
+			cp := &ResultSet{
+				Columns: rs.Columns,
+				Rows:    make([][]types.Value, len(rs.Rows)),
+			}
+			copy(cp.Rows, rs.Rows)
+			return cp, nil
+		}
+	}
+	return nil, oerr.New(oerr.ErrInternal, 0, 0,
+		fmt.Sprintf("CTE %q not found in execution context", p.Name), "")
+}
+
+func (e *Executor) executeRecursiveCTE(p *planner.RecursiveCTEPlan) (*ResultSet, error) {
+	if e.cteRefs == nil {
+		e.cteRefs = make(map[string]*ResultSet)
+	}
+
+	// Execute the base (non-recursive) part.
+	base, err := e.execute(p.Base)
+	if err != nil {
+		return nil, err
+	}
+	result := base
+	delta := base // the step sees only the rows from the previous iteration
+
+	// Fixed-point iteration: each step sees only the previous delta, not all rows.
+	for {
+		e.cteRefs[p.Name] = delta
+		next, err := e.execute(p.Step)
+		if err != nil {
+			return nil, err
+		}
+		if len(next.Rows) == 0 {
+			break
+		}
+		// Normalise column names to match the base CTE columns so that subsequent
+		// iterations can look up those columns by name (e.g. "v" not "?").
+		if len(next.Columns) == len(base.Columns) {
+			next.Columns = base.Columns
+		}
+		if p.All {
+			result = mergeResultSets(result, next)
+		} else {
+			before := len(result.Rows)
+			result = mergeResultSetsDedup(result, next)
+			newRows := result.Rows[before:]
+			if len(newRows) == 0 {
+				break
+			}
+			next = &ResultSet{Columns: result.Columns, Rows: newRows}
+		}
+		delta = next
+	}
+	delete(e.cteRefs, p.Name)
+	return result, nil
+}
+
+// mergeResultSets appends the rows of b into a new ResultSet (UNION ALL semantics).
+func mergeResultSets(a, b *ResultSet) *ResultSet {
+	out := &ResultSet{
+		Columns: a.Columns,
+		Rows:    make([][]types.Value, 0, len(a.Rows)+len(b.Rows)),
+	}
+	out.Rows = append(out.Rows, a.Rows...)
+	out.Rows = append(out.Rows, b.Rows...)
+	return out
+}
+
+// mergeResultSetsDedup appends rows from b that are not already in a (UNION semantics).
+func mergeResultSetsDedup(a, b *ResultSet) *ResultSet {
+	seen := make(map[string]struct{}, len(a.Rows))
+	for _, row := range a.Rows {
+		seen[cteRowKey(row)] = struct{}{}
+	}
+	out := &ResultSet{Columns: a.Columns, Rows: make([][]types.Value, len(a.Rows))}
+	copy(out.Rows, a.Rows)
+	for _, row := range b.Rows {
+		k := cteRowKey(row)
+		if _, dup := seen[k]; !dup {
+			out.Rows = append(out.Rows, row)
+			seen[k] = struct{}{}
+		}
+	}
+	return out
+}
+
+func cteRowKey(row []types.Value) string {
+	var b strings.Builder
+	for i, v := range row {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		b.WriteString(v.String())
+	}
+	return b.String()
 }
 
 // ---- DDL ----

@@ -895,3 +895,40 @@ func TestHashJoinNoMatch(t *testing.T) {
 		t.Fatalf("expected 0 rows, got %d", len(rs.Rows))
 	}
 }
+
+// ---- CTE tests ----
+
+func TestCTENonRecursive(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE employees (id INT, name VARCHAR(100), salary INT);")
+	db.exec_(t, "INSERT INTO employees (id, name, salary) VALUES (1, 'Alice', 80000), (2, 'Bob', 50000), (3, 'Carol', 90000);")
+	rs := db.exec_(t, "WITH high_earners AS (SELECT id, name FROM employees WHERE salary > 60000) SELECT name FROM high_earners;")
+	if len(rs.Rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(rs.Rows))
+	}
+}
+
+func TestCTEChaining(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (v INT);")
+	db.exec_(t, "INSERT INTO t (v) VALUES (1), (2), (3), (4), (5);")
+	rs := db.exec_(t, "WITH evens AS (SELECT v FROM t WHERE v = 2 OR v = 4), doubled AS (SELECT v FROM evens) SELECT v FROM doubled;")
+	if len(rs.Rows) != 2 {
+		t.Fatalf("expected 2 rows from chained CTE, got %d", len(rs.Rows))
+	}
+}
+
+func TestCTERecursiveCount(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	// WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v < 5)
+	rs := db.exec_(t, "WITH RECURSIVE n AS (SELECT 1 AS v UNION ALL SELECT v+1 FROM n WHERE v < 5) SELECT v FROM n;")
+	if len(rs.Rows) != 5 {
+		t.Fatalf("expected 5 rows from recursive CTE, got %d", len(rs.Rows))
+	}
+}

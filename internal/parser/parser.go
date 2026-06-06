@@ -214,6 +214,8 @@ func (p *Parser) parseStatement() (Statement, error) {
 		return &VacuumStmt{Table: tbl}, nil
 	case lexer.TokExplain:
 		return p.parseExplain()
+	case lexer.TokWith:
+		return p.parseWithSelect()
 	}
 	return nil, p.errorf(tok, "unexpected token %q", tok.Literal)
 }
@@ -226,6 +228,72 @@ func (p *Parser) parseExplain() (*ExplainStmt, error) {
 		return nil, err
 	}
 	return &ExplainStmt{Analyze: analyze, Statement: inner}, nil
+}
+
+// parseWithSelect parses WITH [RECURSIVE] cte [(cols)] AS (...), ... SELECT ...
+func (p *Parser) parseWithSelect() (*SelectStmt, error) {
+	p.advance() // WITH
+	recursive := p.consume(lexer.TokRecursive)
+
+	var ctes []CTEClause
+	for {
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		cte := CTEClause{Name: name, Recursive: recursive}
+
+		// Optional column list: name(col1, col2, ...)
+		if p.check(lexer.TokLParen) {
+			p.advance()
+			for {
+				col, err := p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+				cte.Columns = append(cte.Columns, col)
+				if !p.consume(lexer.TokComma) {
+					break
+				}
+			}
+			if _, err := p.expect(lexer.TokRParen); err != nil {
+				return nil, err
+			}
+		}
+
+		// AS (query)
+		if !p.checkLiteral("as") {
+			return nil, p.errorf(p.peek(), "expected AS in CTE definition")
+		}
+		p.advance()
+		if _, err := p.expect(lexer.TokLParen); err != nil {
+			return nil, err
+		}
+		q, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		cte.Query = q
+		if _, err := p.expect(lexer.TokRParen); err != nil {
+			return nil, err
+		}
+		ctes = append(ctes, cte)
+
+		if !p.consume(lexer.TokComma) {
+			break
+		}
+	}
+
+	// Main SELECT
+	if !p.check(lexer.TokSelect) {
+		return nil, p.errorf(p.peek(), "expected SELECT after WITH clause")
+	}
+	sel, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	sel.CTEs = ctes
+	return sel, nil
 }
 
 // ---- SELECT ----
@@ -2368,7 +2436,8 @@ func isNonReservedKeyword(tt lexer.TokenType) bool {
 		lexer.TokIdentity, lexer.TokUser, lexer.TokPassword, lexer.TokPrivilege,
 		lexer.TokRead, lexer.TokWrite, lexer.TokIsolation,
 		lexer.TokNoAction, lexer.TokConflict, lexer.TokNothing, lexer.TokExcluded,
-		lexer.TokMatched, lexer.TokReferences:
+		lexer.TokMatched, lexer.TokReferences, lexer.TokRecursive,
+		lexer.TokReturning, lexer.TokExplain, lexer.TokAnalyze:
 		return true
 	}
 	return false

@@ -138,6 +138,7 @@ const (
 	TokReturning
 	TokExplain
 	TokAnalyze
+	TokRecursive
 
 	// Type keywords
 	TokIntType
@@ -329,6 +330,7 @@ var keywords = map[string]TokenType{
 	"returning": TokReturning,
 	"explain":   TokExplain,
 	"analyze":   TokAnalyze,
+	"recursive": TokRecursive,
 	"databases": TokIdent,
 	"tables":    TokIdent,
 	"indexes":   TokIdent,

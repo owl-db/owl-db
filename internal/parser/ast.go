@@ -171,8 +171,17 @@ type MergeWhen struct {
 
 // ---- DQL Statement ----
 
-// SelectStmt represents SELECT.
+// CTEClause is a single WITH name [(cols)] AS (query) clause.
+type CTEClause struct {
+	Name      string
+	Columns   []string // optional column list
+	Recursive bool
+	Query     *SelectStmt
+}
+
+// SelectStmt represents SELECT (with optional leading WITH/WITH RECURSIVE).
 type SelectStmt struct {
+	CTEs     []CTEClause
 	Distinct bool
 	Columns  []SelectExpr
 	From     *FromClause
