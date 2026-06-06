@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -16,12 +15,14 @@ import (
 	"strings"
 
 	"github.com/hemish/owldb/internal/analyzer"
+	"github.com/hemish/owldb/internal/auth"
 	"github.com/hemish/owldb/internal/executor"
 	"github.com/hemish/owldb/internal/lexer"
 	"github.com/hemish/owldb/internal/parser"
 	"github.com/hemish/owldb/internal/planner"
 	"github.com/hemish/owldb/internal/repl"
 	"github.com/hemish/owldb/internal/storage"
+	"github.com/hemish/owldb/internal/txn"
 	"github.com/hemish/owldb/internal/types"
 )
 
@@ -35,6 +36,9 @@ const (
 	msgAuthOK uint16 = 0x0012
 	msgPong   uint16 = 0x0013
 )
+
+// systemDB is the reserved database used to store user accounts.
+const systemDB = "_system"
 
 func main() {
 	dataDir := flag.String("datadir", "./owldb_data", "data directory path")
@@ -50,11 +54,8 @@ func main() {
 	logfile := flag.String("logfile", "", "log output file path (default: stderr)")
 	flag.Parse()
 
-	// Suppress unused-variable warnings for flags not yet plumbed.
 	_ = pageSize
 	_ = bufferSize
-	_ = user
-	_ = password
 
 	setupLogging(*loglevel, *logfile)
 
@@ -72,8 +73,15 @@ func main() {
 		}
 	}
 
+	// Ensure the system database exists for user storage.
+	_ = engine.GetCatalog().CreateDatabase(systemDB)
+
+	lockMgr := txn.NewLockManager()
+	txnMgr := txn.NewTxnManager(lockMgr)
+	userStore := auth.NewUserStore(engine.GetCatalog(), systemDB)
+
 	if *server {
-		runServer(engine, *port)
+		runServer(engine, txnMgr, lockMgr, userStore, *port)
 		return
 	}
 
@@ -81,6 +89,16 @@ func main() {
 	r, err := repl.New(engine, histPath)
 	if err != nil {
 		log.Fatalf("create repl: %v", err)
+	}
+	r.SetTxnManager(txnMgr, lockMgr)
+
+	// Authenticate user if a password is provided.
+	if *password != "" {
+		ud, authErr := userStore.Authenticate(*user, *password)
+		if authErr != nil {
+			log.Fatalf("authentication failed: %v", authErr)
+		}
+		r.SetUserStore(userStore, ud.Username)
 	}
 
 	if *file != "" {
@@ -95,7 +113,7 @@ func main() {
 		return
 	}
 
-	fmt.Printf("%s\nType 'help;' or '\\version' for information.\n\n", "OwlDB 1.0.0")
+	fmt.Printf("OwlDB 1.0.0\nType 'help;' or '\\version' for information.\n\n")
 	if err := r.Run(); err != nil {
 		log.Fatalf("repl: %v", err)
 	}
@@ -127,7 +145,7 @@ func setupLogging(level, path string) {
 }
 
 // runServer starts a TCP server on the given port.
-func runServer(engine storage.StorageEngine, port int) {
+func runServer(engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *txn.LockManager, userStore *auth.UserStore, port int) {
 	addr := fmt.Sprintf(":%d", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -140,12 +158,12 @@ func runServer(engine storage.StorageEngine, port int) {
 			slog.Error("accept error", "err", err)
 			continue
 		}
-		go handleConn(conn, engine)
+		go handleConn(conn, engine, txnMgr, lockMgr, userStore)
 	}
 }
 
 // handleConn handles one client TCP connection.
-func handleConn(conn net.Conn, engine storage.StorageEngine) {
+func handleConn(conn net.Conn, engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *txn.LockManager, userStore *auth.UserStore) {
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	slog.Info("client connected", "remote", remote)
@@ -154,7 +172,7 @@ func handleConn(conn net.Conn, engine storage.StorageEngine) {
 	cat := engine.GetCatalog()
 	a := analyzer.New(cat, "")
 	p := planner.New(cat, "")
-	e := executor.New(engine)
+	e := executor.NewWithTxn(engine, txnMgr, lockMgr)
 
 	// Expect AUTH as the first message.
 	msgType, payload, err := recvMsg(conn)
@@ -171,13 +189,20 @@ func handleConn(conn net.Conn, engine storage.StorageEngine) {
 		sendMsg(conn, msgError, []byte("malformed auth payload"))
 		return
 	}
-	// username and password are read but user store is not wired in yet.
-	_ = string(payload[1 : 1+ulen])
-	_ = string(payload[2+ulen:])
-	sendMsg(conn, msgAuthOK, nil)
+	username := string(payload[1 : 1+ulen])
+	password := string(payload[2+ulen:])
 
-	br := bufio.NewReader(conn)
-	_ = br
+	if userStore != nil && password != "" {
+		ud, authErr := userStore.Authenticate(username, password)
+		if authErr != nil {
+			sendMsg(conn, msgError, []byte("authentication failed"))
+			return
+		}
+		e.SetUserStore(userStore)
+		e.SetUser(ud.Username)
+	}
+
+	sendMsg(conn, msgAuthOK, nil)
 
 	for {
 		msgType, payload, err := recvMsg(conn)

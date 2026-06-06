@@ -485,6 +485,79 @@ func TestWALWriteReplay(t *testing.T) {
 	}
 }
 
+// ---- DiskEngine round-trip test ----
+
+func TestDiskEngineRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+
+	// Step 1: create engine, schema, insert rows, close.
+	{
+		eng, err := New(dir)
+		if err != nil {
+			t.Fatalf("open engine: %v", err)
+		}
+		if err := eng.CreateDatabase("testdb"); err != nil {
+			t.Fatalf("create database: %v", err)
+		}
+		tbl := &TableDef{
+			Name: "items",
+			Columns: []ColumnDef{
+				{Name: "id", TypeSpec: DataTypeSpec{Type: types.TypeInt}},
+				{Name: "name", TypeSpec: DataTypeSpec{Type: types.TypeVarchar}},
+			},
+		}
+		if err := eng.CreateTable("testdb", tbl); err != nil {
+			t.Fatalf("create table: %v", err)
+		}
+		rows := [][]types.Value{
+			{types.IntValue(1), types.StringValue("alpha")},
+			{types.IntValue(2), types.StringValue("beta")},
+			{types.IntValue(3), types.StringValue("gamma")},
+		}
+		for _, r := range rows {
+			if _, err := eng.Insert("testdb", "items", r); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+
+	// Step 2: reopen engine, scan table, verify 3 rows.
+	{
+		eng2, err := New(dir)
+		if err != nil {
+			t.Fatalf("reopen engine: %v", err)
+		}
+		defer eng2.Close()
+
+		var scanned [][]types.Value
+		err = eng2.Scan("testdb", "items", func(_ RowPointer, vals []types.Value) error {
+			cp := make([]types.Value, len(vals))
+			copy(cp, vals)
+			scanned = append(scanned, cp)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if len(scanned) != 3 {
+			t.Fatalf("expected 3 rows after reopen, got %d", len(scanned))
+		}
+		// Verify row contents.
+		if !scanned[0][0].Equal(types.IntValue(1)) {
+			t.Fatalf("row0 id: expected 1, got %v", scanned[0][0])
+		}
+		if !scanned[1][1].Equal(types.StringValue("beta")) {
+			t.Fatalf("row1 name: expected 'beta', got %v", scanned[1][1])
+		}
+		if !scanned[2][1].Equal(types.StringValue("gamma")) {
+			t.Fatalf("row2 name: expected 'gamma', got %v", scanned[2][1])
+		}
+	}
+}
+
 // ---- BufferPool tests ----
 
 func TestBufferPool(t *testing.T) {

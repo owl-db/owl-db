@@ -8,11 +8,13 @@ import (
 	"strings"
 
 	"github.com/hemish/owldb/internal/analyzer"
+	"github.com/hemish/owldb/internal/auth"
 	"github.com/hemish/owldb/internal/executor"
 	"github.com/hemish/owldb/internal/lexer"
 	"github.com/hemish/owldb/internal/parser"
 	"github.com/hemish/owldb/internal/planner"
 	"github.com/hemish/owldb/internal/storage"
+	"github.com/hemish/owldb/internal/txn"
 	"golang.org/x/term"
 )
 
@@ -65,6 +67,18 @@ func New(engine storage.StorageEngine, historyPath string) (*REPL, error) {
 
 // SetOutput redirects REPL output (used in tests).
 func (r *REPL) SetOutput(w io.Writer) { r.out = w }
+
+// SetTxnManager wires a TxnManager and LockManager into the executor.
+func (r *REPL) SetTxnManager(tm *txn.TxnManager, lm *txn.LockManager) {
+	r.exec.SetTxnManager(tm)
+	r.exec.SetLockManager(lm)
+}
+
+// SetUserStore wires a UserStore into the REPL and executor for auth and privilege checking.
+func (r *REPL) SetUserStore(us *auth.UserStore, username string) {
+	r.exec.SetUserStore(us)
+	r.exec.SetUser(username)
+}
 
 // Run starts the REPL loop. Returns when the user exits.
 func (r *REPL) Run() error {
@@ -294,6 +308,8 @@ func (r *REPL) execMeta(cmd string) bool {
 		for i, e := range entries {
 			fmt.Fprintf(r.out, "  %d  %s\n", i+1, e)
 		}
+	case `\indexes`:
+		r.runQuery("SHOW INDEXES;")
 	case `\version`:
 		fmt.Fprintln(r.out, version)
 	default:

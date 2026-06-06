@@ -12,10 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hemish/owldb/internal/auth"
 	oerr "github.com/hemish/owldb/internal/errors"
 	"github.com/hemish/owldb/internal/parser"
 	"github.com/hemish/owldb/internal/planner"
 	"github.com/hemish/owldb/internal/storage"
+	"github.com/hemish/owldb/internal/txn"
 	"github.com/hemish/owldb/internal/types"
 )
 
@@ -32,13 +34,18 @@ type ScalarFunc func(args []types.Value) (types.Value, error)
 
 // Executor walks a LogicalPlan tree and evaluates it.
 type Executor struct {
-	engine    storage.StorageEngine
-	catalog   *storage.Catalog
-	currentDB string
-	functions map[string]ScalarFunc
+	engine      storage.StorageEngine
+	catalog     *storage.Catalog
+	currentDB   string
+	functions   map[string]ScalarFunc
+	txnMgr      *txn.TxnManager
+	lockMgr     *txn.LockManager
+	currentTxn  *txn.Transaction
+	userStore   *auth.UserStore
+	currentUser string
 }
 
-// New creates an Executor.
+// New creates an Executor without transaction or auth support.
 func New(engine storage.StorageEngine) *Executor {
 	e := &Executor{
 		engine:    engine,
@@ -47,6 +54,48 @@ func New(engine storage.StorageEngine) *Executor {
 	}
 	e.registerBuiltins()
 	return e
+}
+
+// NewWithTxn creates an Executor with transaction and lock manager support.
+func NewWithTxn(engine storage.StorageEngine, txnMgr *txn.TxnManager, lockMgr *txn.LockManager) *Executor {
+	e := &Executor{
+		engine:    engine,
+		catalog:   engine.GetCatalog(),
+		functions: make(map[string]ScalarFunc),
+		txnMgr:    txnMgr,
+		lockMgr:   lockMgr,
+	}
+	e.registerBuiltins()
+	return e
+}
+
+// SetTxnManager sets the transaction manager on an existing Executor.
+func (e *Executor) SetTxnManager(tm *txn.TxnManager) { e.txnMgr = tm }
+
+// SetLockManager sets the lock manager on an existing Executor.
+func (e *Executor) SetLockManager(lm *txn.LockManager) { e.lockMgr = lm }
+
+// SetUserStore sets the user store and enables privilege checking.
+func (e *Executor) SetUserStore(us *auth.UserStore) { e.userStore = us }
+
+// SetUser sets the currently authenticated user for privilege checks.
+func (e *Executor) SetUser(username string) { e.currentUser = username }
+
+// txnID returns the current transaction ID, or 0 if no transaction is active.
+func (e *Executor) txnID() uint64 {
+	if e.currentTxn != nil {
+		return e.currentTxn.ID
+	}
+	return 0
+}
+
+// checkPriv verifies the current user has a privilege on an object.
+// Returns nil if no UserStore is configured (auth disabled).
+func (e *Executor) checkPriv(object string, priv auth.Privilege) error {
+	if e.userStore == nil {
+		return nil
+	}
+	return e.userStore.CheckPrivilege(e.currentUser, object, priv)
 }
 
 // SetDatabase sets the active database.
@@ -124,13 +173,35 @@ func (e *Executor) executeDDL(stmt parser.Statement) (*ResultSet, error) {
 		return e.execCreateIndex(s)
 	case *parser.DropIndexStmt:
 		return e.execDropIndex(s)
-	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
-		*parser.SavepointStmt, *parser.ReleaseStmt:
-		return &ResultSet{}, nil // TCL stubs
-	case *parser.GrantStmt, *parser.RevokeStmt:
-		return &ResultSet{}, nil // DCL stubs
-	case *parser.CreateUserStmt, *parser.DropUserStmt, *parser.AlterUserStmt:
-		return &ResultSet{}, nil
+	case *parser.BeginStmt:
+		return e.execBegin(s)
+	case *parser.CommitStmt:
+		return e.execCommit()
+	case *parser.RollbackStmt:
+		return e.execRollback(s)
+	case *parser.SavepointStmt:
+		return e.execSavepoint(s)
+	case *parser.ReleaseStmt:
+		return e.execRelease(s)
+	case *parser.GrantStmt:
+		return e.execGrant(s)
+	case *parser.RevokeStmt:
+		return e.execRevoke(s)
+	case *parser.CreateUserStmt:
+		if e.userStore == nil {
+			return &ResultSet{}, nil
+		}
+		return &ResultSet{}, e.userStore.CreateUser(s.Name, s.Password)
+	case *parser.DropUserStmt:
+		if e.userStore == nil {
+			return &ResultSet{}, nil
+		}
+		return &ResultSet{}, e.userStore.DropUser(s.Name)
+	case *parser.AlterUserStmt:
+		if e.userStore == nil {
+			return &ResultSet{}, nil
+		}
+		return &ResultSet{}, e.userStore.UpdatePassword(s.Name, s.Password)
 	default:
 		return nil, oerr.New(oerr.ErrInternal, 0, 0,
 			fmt.Sprintf("unknown DDL statement %T", stmt), "")
@@ -402,6 +473,111 @@ func (e *Executor) execDropIndex(s *parser.DropIndexStmt) (*ResultSet, error) {
 	return &ResultSet{}, err
 }
 
+// ---- TCL helpers ----
+
+func (e *Executor) execBegin(s *parser.BeginStmt) (*ResultSet, error) {
+	if e.currentTxn != nil {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0, "there is already a transaction in progress", "")
+	}
+	if e.txnMgr == nil {
+		return &ResultSet{}, nil
+	}
+	iso := parseIsolation(s.Isolation)
+	t, err := e.txnMgr.Begin(iso)
+	if err != nil {
+		return nil, err
+	}
+	e.currentTxn = t
+	return &ResultSet{}, nil
+}
+
+func (e *Executor) execCommit() (*ResultSet, error) {
+	if e.currentTxn == nil || e.txnMgr == nil {
+		return &ResultSet{}, nil
+	}
+	if err := e.txnMgr.Commit(e.currentTxn); err != nil {
+		return nil, err
+	}
+	e.currentTxn = nil
+	return &ResultSet{}, nil
+}
+
+func (e *Executor) execRollback(s *parser.RollbackStmt) (*ResultSet, error) {
+	if e.currentTxn == nil || e.txnMgr == nil {
+		return &ResultSet{}, nil
+	}
+	if s.Savepoint != "" {
+		return &ResultSet{}, e.txnMgr.RollbackTo(e.currentTxn, s.Savepoint)
+	}
+	if err := e.txnMgr.Rollback(e.currentTxn); err != nil {
+		return nil, err
+	}
+	e.currentTxn = nil
+	return &ResultSet{}, nil
+}
+
+func (e *Executor) execSavepoint(s *parser.SavepointStmt) (*ResultSet, error) {
+	if e.currentTxn == nil || e.txnMgr == nil {
+		return &ResultSet{}, nil
+	}
+	return &ResultSet{}, e.txnMgr.Savepoint(e.currentTxn, s.Name)
+}
+
+func (e *Executor) execRelease(s *parser.ReleaseStmt) (*ResultSet, error) {
+	if e.currentTxn == nil || e.txnMgr == nil {
+		return &ResultSet{}, nil
+	}
+	return &ResultSet{}, e.txnMgr.Release(e.currentTxn, s.Name)
+}
+
+// parseIsolation converts the isolation string from a BeginStmt to an IsolationLevel.
+func parseIsolation(s string) txn.IsolationLevel {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "READ UNCOMMITTED":
+		return txn.ReadUncommitted
+	case "REPEATABLE READ":
+		return txn.RepeatableRead
+	case "SERIALIZABLE":
+		return txn.Serializable
+	default:
+		return txn.ReadCommitted
+	}
+}
+
+// ---- DCL helpers ----
+
+func (e *Executor) execGrant(s *parser.GrantStmt) (*ResultSet, error) {
+	if e.userStore == nil {
+		return &ResultSet{}, nil
+	}
+	var privs []auth.Privilege
+	for _, p := range s.Privileges {
+		if priv, ok := auth.ParsePrivilege(p); ok {
+			privs = append(privs, priv)
+		}
+	}
+	if err := e.userStore.Grant(s.To, s.Object, privs, s.WithGrant); err != nil {
+		return nil, err
+	}
+	return &ResultSet{}, nil
+}
+
+func (e *Executor) execRevoke(s *parser.RevokeStmt) (*ResultSet, error) {
+	if e.userStore == nil {
+		return &ResultSet{}, nil
+	}
+	var privs []auth.Privilege
+	for _, p := range s.Privileges {
+		if priv, ok := auth.ParsePrivilege(p); ok {
+			privs = append(privs, priv)
+		}
+	}
+	if err := e.userStore.Revoke(s.From, s.Object, privs); err != nil {
+		return nil, err
+	}
+	return &ResultSet{}, nil
+}
+
 // ---- Utility ----
 
 func (e *Executor) executeUtility(stmt parser.Statement) (*ResultSet, error) {
@@ -532,6 +708,14 @@ type row struct {
 func (e *Executor) executeSeqScan(p *planner.SeqScanPlan) (*ResultSet, error) {
 	if p.DB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+	}
+	if err := e.checkPriv(p.Table, auth.PrivSelect); err != nil {
+		return nil, err
+	}
+	if e.lockMgr != nil && e.currentTxn != nil {
+		if err := e.lockMgr.AcquireTableLock(e.currentTxn.ID, p.Table, txn.LockShare); err != nil {
+			return nil, err
+		}
 	}
 	tbl, err := e.catalog.GetTable(p.DB, p.Table)
 	if err != nil {
@@ -802,6 +986,14 @@ func (e *Executor) executeInsert(p *planner.InsertPlan) (*ResultSet, error) {
 	if p.DB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
 	}
+	if err := e.checkPriv(p.Table, auth.PrivInsert); err != nil {
+		return nil, err
+	}
+	if e.lockMgr != nil && e.txnMgr != nil && e.currentTxn != nil {
+		if err := e.lockMgr.AcquireTableLock(e.currentTxn.ID, p.Table, txn.LockExclusive); err != nil {
+			return nil, err
+		}
+	}
 	tbl, err := e.catalog.GetTable(p.DB, p.Table)
 	if err != nil {
 		return nil, oerr.New(oerr.ErrTableNotFound, 0, 0,
@@ -901,6 +1093,14 @@ func (e *Executor) executeUpdate(p *planner.UpdatePlan) (*ResultSet, error) {
 	if p.DB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
 	}
+	if err := e.checkPriv(p.Table, auth.PrivUpdate); err != nil {
+		return nil, err
+	}
+	if e.lockMgr != nil && e.txnMgr != nil && e.currentTxn != nil {
+		if err := e.lockMgr.AcquireTableLock(e.currentTxn.ID, p.Table, txn.LockExclusive); err != nil {
+			return nil, err
+		}
+	}
 	tbl, err := e.catalog.GetTable(p.DB, p.Table)
 	if err != nil {
 		return nil, oerr.New(oerr.ErrTableNotFound, 0, 0,
@@ -981,6 +1181,14 @@ func (e *Executor) executeDelete(p *planner.DeletePlan) (*ResultSet, error) {
 	if p.DB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
 	}
+	if err := e.checkPriv(p.Table, auth.PrivDelete); err != nil {
+		return nil, err
+	}
+	if e.lockMgr != nil && e.txnMgr != nil && e.currentTxn != nil {
+		if err := e.lockMgr.AcquireTableLock(e.currentTxn.ID, p.Table, txn.LockExclusive); err != nil {
+			return nil, err
+		}
+	}
 	tbl, err := e.catalog.GetTable(p.DB, p.Table)
 	if err != nil {
 		return nil, oerr.New(oerr.ErrTableNotFound, 0, 0,
@@ -1026,6 +1234,11 @@ func (e *Executor) executeDelete(p *planner.DeletePlan) (*ResultSet, error) {
 func (e *Executor) executeUpsert(p *planner.UpsertPlan) (*ResultSet, error) {
 	if p.DB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+	}
+	if e.lockMgr != nil && e.txnMgr != nil && e.currentTxn != nil {
+		if err := e.lockMgr.AcquireTableLock(e.currentTxn.ID, p.Table, txn.LockExclusive); err != nil {
+			return nil, err
+		}
 	}
 	tbl, err := e.catalog.GetTable(p.DB, p.Table)
 	if err != nil {
@@ -2302,7 +2515,10 @@ func (e *Executor) registerBuiltins() {
 		return types.StringValue(e.currentDB), nil
 	}
 	r["user"] = func(args []types.Value) (types.Value, error) {
-		u := os.Getenv("OWLDB_USER")
+		u := e.currentUser
+		if u == "" {
+			u = os.Getenv("OWLDB_USER")
+		}
 		if u == "" {
 			u = "root"
 		}
