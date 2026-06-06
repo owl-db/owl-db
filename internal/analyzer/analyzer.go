@@ -57,7 +57,8 @@ func (a *Analyzer) Analyse(stmt parser.Statement) error {
 		*parser.PrintStmt, *parser.VacuumStmt,
 		*parser.GrantStmt, *parser.RevokeStmt,
 		*parser.CreateUserStmt, *parser.DropUserStmt, *parser.AlterUserStmt,
-		*parser.MergeStmt:
+		*parser.MergeStmt,
+		*parser.CreateViewStmt, *parser.DropViewStmt:
 		return nil
 	default:
 		return nil
@@ -164,6 +165,10 @@ func (a *Analyzer) addTableToScope(sc scope, tableName, alias string) error {
 	}
 	tbl, err := a.catalog.GetTable(a.currentDB, tableName)
 	if err != nil {
+		// Check if it's a view — views are valid as table references.
+		if _, viewErr := a.catalog.GetView(a.currentDB, tableName); viewErr == nil {
+			return nil // view exists; accept all column references from it
+		}
 		return oerr.New(oerr.ErrUnknownTable, 0, 0,
 			fmt.Sprintf("unknown table %q", tableName), "")
 	}

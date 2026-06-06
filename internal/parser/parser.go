@@ -1050,6 +1050,8 @@ func (p *Parser) parseCreate() (Statement, error) {
 		return p.parseCreateIndex(true)
 	case lexer.TokUser:
 		return p.parseCreateUser()
+	case lexer.TokView:
+		return p.parseCreateView()
 	}
 	// CREATE IF NOT EXISTS TABLE ...
 	if p.checkLiteral("if") {
@@ -1057,6 +1059,34 @@ func (p *Parser) parseCreate() (Statement, error) {
 		return p.parseCreateTable()
 	}
 	return nil, p.errorf(tok, "unexpected token after CREATE: %q", tok.Literal)
+}
+
+func (p *Parser) parseCreateView() (*CreateViewStmt, error) {
+	p.advance() // VIEW
+	ifNotExists := p.consumeIfNotExists()
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	if !p.checkLiteral("as") {
+		return nil, p.errorf(p.peek(), "expected AS after view name")
+	}
+	p.advance() // AS
+
+	// Capture raw SQL position before parsing SELECT.
+	startPos := p.pos
+	q, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	// Reconstruct a rough raw SQL from the tokens we consumed.
+	var rawParts []string
+	for i := startPos; i < p.pos; i++ {
+		rawParts = append(rawParts, p.tokens[i].Literal)
+	}
+	rawSQL := strings.Join(rawParts, " ")
+
+	return &CreateViewStmt{Name: name, IfNotExists: ifNotExists, Query: q, RawSQL: rawSQL}, nil
 }
 
 func (p *Parser) parseCreateDatabase() (*CreateDatabaseStmt, error) {
@@ -1547,6 +1577,14 @@ func (p *Parser) parseDrop() (Statement, error) {
 			return nil, err
 		}
 		return &DropUserStmt{Name: name}, nil
+	case lexer.TokView:
+		p.advance()
+		ifExists := p.consumeIfExists()
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		return &DropViewStmt{Name: name, IfExists: ifExists}, nil
 	}
 	return nil, p.errorf(tok, "unexpected token after DROP: %q", tok.Literal)
 }

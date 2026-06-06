@@ -46,11 +46,27 @@ func (*CreateUserStmt) statementNode()     {}
 func (*DropUserStmt) statementNode()       {}
 func (*AlterUserStmt) statementNode()      {}
 func (*ExplainStmt) statementNode()        {}
+func (*CreateViewStmt) statementNode()     {}
+func (*DropViewStmt) statementNode()       {}
 
 // ExplainStmt represents EXPLAIN [ANALYZE] <statement>.
 type ExplainStmt struct {
 	Analyze   bool
 	Statement Statement
+}
+
+// CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS select.
+type CreateViewStmt struct {
+	Name        string
+	IfNotExists bool
+	Query       *SelectStmt
+	RawSQL      string // original SQL of the SELECT, for storage
+}
+
+// DropViewStmt represents DROP VIEW [IF EXISTS] name.
+type DropViewStmt struct {
+	Name     string
+	IfExists bool
 }
 
 // ---- DDL Statements ----

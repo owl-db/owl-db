@@ -3,6 +3,7 @@ package planner
 import (
 	"fmt"
 
+	"github.com/hemish/owldb/internal/lexer"
 	"github.com/hemish/owldb/internal/parser"
 	"github.com/hemish/owldb/internal/storage"
 )
@@ -43,7 +44,8 @@ func (p *Planner) Plan(stmt parser.Statement) (LogicalPlan, error) {
 		*parser.CreateUserStmt, *parser.DropUserStmt, *parser.AlterUserStmt,
 		*parser.GrantStmt, *parser.RevokeStmt,
 		*parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
-		*parser.SavepointStmt, *parser.ReleaseStmt:
+		*parser.SavepointStmt, *parser.ReleaseStmt,
+		*parser.CreateViewStmt, *parser.DropViewStmt:
 		return &DDLPlan{Stmt: s}, nil
 	case *parser.UseStmt, *parser.ShowStmt, *parser.DescribeStmt,
 		*parser.PrintStmt, *parser.VacuumStmt:
@@ -212,11 +214,33 @@ func (p *Planner) planFromWithCTEs(from *parser.FromClause, ctes map[string]Logi
 	return left, nil
 }
 
-// planScan creates a SeqScanPlan (or IndexScanPlan if an index is available).
-// Index selection is done at a coarser level; we return SeqScan here and let
-// the executor decide. Full index-push-down requires cost estimation.
+// planScan creates a SeqScanPlan, or inlines a view definition if tableName refers to a view.
 func (p *Planner) planScan(tableName, alias string) LogicalPlan {
+	if p.currentDB != "" {
+		if view, err := p.catalog.GetView(p.currentDB, tableName); err == nil {
+			// Re-parse the view definition and return its plan.
+			if inner, err := p.planViewDefinition(view.Definition); err == nil {
+				return inner
+			}
+		}
+	}
 	return &SeqScanPlan{DB: p.currentDB, Table: tableName, Alias: alias}
+}
+
+// planViewDefinition re-parses and plans a stored view SELECT string.
+func (p *Planner) planViewDefinition(sql string) (LogicalPlan, error) {
+	lx := lexer.New(sql)
+	tokens := lx.Tokenise()
+	par := parser.New(tokens)
+	stmt, err := par.Parse()
+	if err != nil {
+		return nil, err
+	}
+	sel, ok := stmt.(*parser.SelectStmt)
+	if !ok {
+		return nil, fmt.Errorf("view definition is not a SELECT")
+	}
+	return p.planSelect(sel)
 }
 
 // chooseJoinStrategy selects the best join algorithm.

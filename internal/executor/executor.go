@@ -334,10 +334,42 @@ func (e *Executor) executeDDL(stmt parser.Statement) (*ResultSet, error) {
 			return &ResultSet{}, nil
 		}
 		return &ResultSet{}, e.userStore.UpdatePassword(s.Name, s.Password)
+	case *parser.CreateViewStmt:
+		return e.execCreateView(s)
+	case *parser.DropViewStmt:
+		return e.execDropView(s)
 	default:
 		return nil, oerr.New(oerr.ErrInternal, 0, 0,
 			fmt.Sprintf("unknown DDL statement %T", stmt), "")
 	}
+}
+
+func (e *Executor) execCreateView(s *parser.CreateViewStmt) (*ResultSet, error) {
+	if e.currentDB == "" {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+	}
+	_, err := e.catalog.GetView(e.currentDB, s.Name)
+	if err == nil {
+		// View already exists.
+		if s.IfNotExists {
+			return &ResultSet{}, nil
+		}
+		return nil, oerr.New(oerr.ErrInternal, 0, 0,
+			fmt.Sprintf("view %q already exists", s.Name), "")
+	}
+	v := &storage.ViewDef{Name: s.Name, Definition: s.RawSQL}
+	return &ResultSet{}, e.catalog.CreateView(e.currentDB, v)
+}
+
+func (e *Executor) execDropView(s *parser.DropViewStmt) (*ResultSet, error) {
+	if e.currentDB == "" {
+		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+	}
+	err := e.catalog.DropView(e.currentDB, s.Name)
+	if err != nil && s.IfExists {
+		return &ResultSet{}, nil
+	}
+	return &ResultSet{}, err
 }
 
 func (e *Executor) execCreateDatabase(s *parser.CreateDatabaseStmt) (*ResultSet, error) {
@@ -804,6 +836,17 @@ func (e *Executor) execShow(s *parser.ShowStmt) (*ResultSet, error) {
 			}
 		}
 		return &ResultSet{Columns: []string{"Table", "Index", "Unique", "Columns"}, Rows: rows}, nil
+
+	case "VIEWS":
+		if e.currentDB == "" {
+			return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
+		}
+		views := e.catalog.ListViews(e.currentDB)
+		rows := make([][]types.Value, len(views))
+		for i, v := range views {
+			rows[i] = []types.Value{types.StringValue(v)}
+		}
+		return &ResultSet{Columns: []string{"Views_in_" + e.currentDB}, Rows: rows}, nil
 	}
 	return &ResultSet{}, nil
 }

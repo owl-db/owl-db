@@ -72,6 +72,19 @@ func (db *testDB) mustFail(t *testing.T, sql string) {
 	}
 }
 
+func (db *testDB) tryExec(sql string) (*ResultSet, error) {
+	toks := lexer.New(sql).Tokenise()
+	stmt, err := parser.New(toks).Parse()
+	if err != nil {
+		return nil, err
+	}
+	p, err := db.plan.Plan(stmt)
+	if err != nil {
+		return nil, err
+	}
+	return db.exec.Execute(p)
+}
+
 // ---- DDL tests ----
 
 func TestCreateAndDropDatabase(t *testing.T) {
@@ -894,6 +907,45 @@ func TestHashJoinNoMatch(t *testing.T) {
 	if len(rs.Rows) != 0 {
 		t.Fatalf("expected 0 rows, got %d", len(rs.Rows))
 	}
+}
+
+// ---- View tests ----
+
+func TestCreateAndQueryView(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE users (id INT, name VARCHAR(100), active INT);")
+	db.exec_(t, "INSERT INTO users (id, name, active) VALUES (1, 'Alice', 1), (2, 'Bob', 0), (3, 'Carol', 1);")
+	db.exec_(t, "CREATE VIEW active_users AS SELECT id, name FROM users WHERE active = 1;")
+	rs := db.exec_(t, "SELECT name FROM active_users;")
+	if len(rs.Rows) != 2 {
+		t.Fatalf("expected 2 rows from view, got %d", len(rs.Rows))
+	}
+}
+
+func TestDropView(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	db.exec_(t, "CREATE VIEW v AS SELECT id FROM t;")
+	db.exec_(t, "DROP VIEW v;")
+	// After drop, querying the view should fail.
+	_, err := db.tryExec("SELECT id FROM v;")
+	if err == nil {
+		t.Fatal("expected error querying dropped view")
+	}
+}
+
+func TestCreateViewIfNotExists(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	db.exec_(t, "CREATE VIEW v AS SELECT id FROM t;")
+	// Creating the same view again with IF NOT EXISTS should not error.
+	db.exec_(t, "CREATE VIEW IF NOT EXISTS v AS SELECT id FROM t;")
 }
 
 // ---- Window function tests ----

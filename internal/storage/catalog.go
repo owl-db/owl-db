@@ -117,10 +117,17 @@ func (td *TableDef) PKCols() []string {
 	return pks
 }
 
+// ViewDef stores a named view's SQL definition.
+type ViewDef struct {
+	Name       string `json:"name"`
+	Definition string `json:"definition"` // original OQL SELECT string
+}
+
 // DatabaseDef holds all table definitions for one database.
 type DatabaseDef struct {
 	Name   string               `json:"name"`
 	Tables map[string]*TableDef `json:"tables"`
+	Views  map[string]*ViewDef  `json:"views,omitempty"`
 	Users  []*UserRecord        `json:"users,omitempty"`
 }
 
@@ -386,6 +393,72 @@ func (c *Catalog) ListTables(dbName string) []string {
 	names := make([]string, 0, len(db.Tables))
 	for k := range db.Tables {
 		names = append(names, k)
+	}
+	return names
+}
+
+// CreateView adds a view definition to the specified database.
+func (c *Catalog) CreateView(dbName string, v *ViewDef) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	db, ok := c.Databases[dbName]
+	if !ok {
+		return oerr.New(oerr.ErrDatabaseNotFound, 0, 0,
+			fmt.Sprintf("database %q not found", dbName), "")
+	}
+	if db.Views == nil {
+		db.Views = make(map[string]*ViewDef)
+	}
+	db.Views[v.Name] = v
+	return c.saveLocked()
+}
+
+// DropView removes a view definition.
+func (c *Catalog) DropView(dbName, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	db, ok := c.Databases[dbName]
+	if !ok {
+		return oerr.New(oerr.ErrDatabaseNotFound, 0, 0,
+			fmt.Sprintf("database %q not found", dbName), "")
+	}
+	if db.Views == nil || db.Views[name] == nil {
+		return oerr.New(oerr.ErrTableNotFound, 0, 0,
+			fmt.Sprintf("view %q not found", name), "")
+	}
+	delete(db.Views, name)
+	return c.saveLocked()
+}
+
+// GetView returns the ViewDef for the named view, or an error if not found.
+func (c *Catalog) GetView(dbName, name string) (*ViewDef, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db, ok := c.Databases[dbName]
+	if !ok {
+		return nil, oerr.New(oerr.ErrDatabaseNotFound, 0, 0,
+			fmt.Sprintf("database %q not found", dbName), "")
+	}
+	if db.Views != nil {
+		if v, ok := db.Views[name]; ok {
+			return v, nil
+		}
+	}
+	return nil, oerr.New(oerr.ErrTableNotFound, 0, 0,
+		fmt.Sprintf("view %q not found", name), "")
+}
+
+// ListViews returns the names of all views in dbName.
+func (c *Catalog) ListViews(dbName string) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db, ok := c.Databases[dbName]
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(db.Views))
+	for name := range db.Views {
+		names = append(names, name)
 	}
 	return names
 }
