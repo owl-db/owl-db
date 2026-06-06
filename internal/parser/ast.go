@@ -349,8 +349,11 @@ type DescribeStmt struct{ Table string }
 // PrintStmt represents PRINT 'message'.
 type PrintStmt struct{ Message Expr }
 
-// VacuumStmt represents VACUUM.
-type VacuumStmt struct{ Table string }
+// VacuumStmt represents VACUUM [VERBOSE] [TABLE] [tablename].
+type VacuumStmt struct {
+	Table   string
+	Verbose bool
+}
 
 // ---- Column and constraint types ----
 

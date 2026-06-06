@@ -204,7 +204,12 @@ func (p *Parser) parseStatement() (Statement, error) {
 		return &PrintStmt{Message: msg}, nil
 	case lexer.TokVacuum:
 		p.advance()
-		// Accept optional TABLE keyword: VACUUM [TABLE] [tablename]
+		// Accept VERBOSE option: VACUUM [VERBOSE] [TABLE] [tablename]
+		verbose := false
+		if p.check(lexer.TokVerbose) {
+			p.advance()
+			verbose = true
+		}
 		if p.check(lexer.TokTable) {
 			p.advance()
 		}
@@ -212,7 +217,7 @@ func (p *Parser) parseStatement() (Statement, error) {
 		if p.check(lexer.TokIdent) {
 			tbl = p.advance().Literal
 		}
-		return &VacuumStmt{Table: tbl}, nil
+		return &VacuumStmt{Table: tbl, Verbose: verbose}, nil
 	case lexer.TokExplain:
 		return p.parseExplain()
 	case lexer.TokWith:

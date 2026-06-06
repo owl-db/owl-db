@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
@@ -49,6 +50,7 @@ func main() {
 	server := flag.Bool("server", false, "start TCP server instead of REPL")
 	port := flag.Int("port", 5678, "TCP port for server mode")
 	pgPort := flag.Int("pgport", 5432, "PostgreSQL wire protocol port (0 to disable)")
+	vacuumInterval := flag.Duration("vacuum-interval", 0, "auto-vacuum interval (0 = disabled, e.g. 30m)")
 	file := flag.String("file", "", "path to .oql script file to execute")
 	exec := flag.String("exec", "", "execute a single OQL statement and exit")
 	user := flag.String("user", "root", "login username")
@@ -84,6 +86,10 @@ func main() {
 	lockMgr := txn.NewLockManager()
 	txnMgr := txn.NewTxnManager(lockMgr)
 	userStore := auth.NewUserStore(engine.GetCatalog(), systemDB)
+
+	if *vacuumInterval > 0 {
+		go startAutoVacuum(engine, *vacuumInterval)
+	}
 
 	if *server {
 		if *pgPort > 0 {
@@ -448,6 +454,22 @@ func handlePGConn(raw net.Conn, engine storage.StorageEngine, txnMgr *txn.TxnMan
 		default:
 			// Ignore unknown message types (Sync, Flush, etc.) and send RFQ.
 			_ = pgConn.SendReadyForQuery()
+		}
+	}
+}
+
+// startAutoVacuum periodically vacuums every table in every database.
+func startAutoVacuum(engine storage.StorageEngine, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		cat := engine.GetCatalog()
+		for _, dbName := range cat.ListDatabases() {
+			for _, tblName := range cat.ListTables(dbName) {
+				if err := engine.VacuumTable(dbName, tblName); err != nil {
+					slog.Warn("auto-vacuum failed", "db", dbName, "table", tblName, "err", err)
+				}
+			}
 		}
 	}
 }

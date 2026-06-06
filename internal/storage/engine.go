@@ -35,17 +35,22 @@ type StorageEngine interface {
 	CreateIndex(dbName, tableName string, idx IndexDef) error
 	DropIndexFiles(dbName, tableName, indexName string) error
 
+	// VacuumTable compacts the heap file and rebuilds indexes.
+	VacuumTable(dbName, tableName string) error
+
 	// Close releases all resources.
 	Close() error
 }
 
 // DiskEngine implements StorageEngine using heap files on disk.
 type DiskEngine struct {
-	dataDir string
-	catalog *Catalog
-	mu      sync.Mutex
-	heaps   map[string]*HeapFile // key: "dbName/tableName"
-	btrees  map[string]*BTree    // key: "dbName/tableName/colName"
+	dataDir  string
+	catalog  *Catalog
+	mu       sync.Mutex
+	heaps    map[string]*HeapFile // key: "dbName/tableName"
+	btrees   map[string]*BTree    // key: "dbName/tableName/colName"
+	tblMuMu  sync.Mutex
+	tblMus   map[string]*sync.RWMutex // per-table RWMutex, key: "dbName/tableName"
 }
 
 // New creates or opens a DiskEngine rooted at dataDir.
@@ -62,6 +67,7 @@ func New(dataDir string) (*DiskEngine, error) {
 		catalog: cat,
 		heaps:   make(map[string]*HeapFile),
 		btrees:  make(map[string]*BTree),
+		tblMus:  make(map[string]*sync.RWMutex),
 	}, nil
 }
 
@@ -145,7 +151,38 @@ func (e *DiskEngine) Insert(dbName, tableName string, vals []types.Value) (RowPo
 	if err != nil {
 		return RowPointer{}, err
 	}
-	return h.InsertRow(data)
+	mu := e.tableRWMu(dbName, tableName)
+	mu.Lock()
+	defer mu.Unlock()
+	ptr, err := h.InsertRow(data)
+	if err != nil {
+		return RowPointer{}, err
+	}
+	e.updateIndexesOnInsert(dbName, tbl, vals, ptr)
+	return ptr, nil
+}
+
+// updateIndexesOnInsert maintains B-Tree indexes after a heap insert.
+func (e *DiskEngine) updateIndexesOnInsert(dbName string, tbl *TableDef, vals []types.Value, ptr RowPointer) {
+	for _, idx := range tbl.Indexes {
+		if len(idx.Columns) == 0 {
+			continue
+		}
+		colName := idx.Columns[0]
+		colIdx := tbl.ColIndex(colName)
+		if colIdx < 0 || colIdx >= len(vals) {
+			continue
+		}
+		key, err := SerialiseKey(tbl.Columns[colIdx], vals[colIdx])
+		if err != nil {
+			continue
+		}
+		bt, err := e.OpenIndex(dbName, tbl.Name, colName)
+		if err != nil {
+			continue
+		}
+		_ = bt.Insert(key, ptr)
+	}
 }
 
 func (e *DiskEngine) Scan(dbName, tableName string, fn func(ptr RowPointer, vals []types.Value) error) error {
@@ -157,6 +194,9 @@ func (e *DiskEngine) Scan(dbName, tableName string, fn func(ptr RowPointer, vals
 	if err != nil {
 		return err
 	}
+	mu := e.tableRWMu(dbName, tableName)
+	mu.RLock()
+	defer mu.RUnlock()
 	return h.Scan(func(ptr RowPointer, data []byte) error {
 		vals, err := Deserialise(tbl.Columns, data)
 		if err != nil {
@@ -167,11 +207,48 @@ func (e *DiskEngine) Scan(dbName, tableName string, fn func(ptr RowPointer, vals
 }
 
 func (e *DiskEngine) Delete(dbName, tableName string, ptr RowPointer) error {
+	tbl, err := e.catalog.GetTable(dbName, tableName)
+	if err != nil {
+		return err
+	}
 	h, err := e.getHeap(dbName, tableName)
 	if err != nil {
 		return err
 	}
+	mu := e.tableRWMu(dbName, tableName)
+	mu.Lock()
+	defer mu.Unlock()
+	// Read the row before deleting so we can remove index entries.
+	rawData, _ := h.ReadRow(ptr)
+	if rawData != nil {
+		if oldVals, err2 := Deserialise(tbl.Columns, rawData); err2 == nil {
+			e.removeFromIndexes(dbName, tbl, oldVals)
+		}
+	}
 	return h.DeleteRow(ptr)
+}
+
+// removeFromIndexes removes a row's key from all B-Tree indexes.
+func (e *DiskEngine) removeFromIndexes(dbName string, tbl *TableDef, vals []types.Value) {
+	for _, idx := range tbl.Indexes {
+		if len(idx.Columns) == 0 {
+			continue
+		}
+		colName := idx.Columns[0]
+		colIdx := tbl.ColIndex(colName)
+		if colIdx < 0 || colIdx >= len(vals) {
+			continue
+		}
+		key, err := SerialiseKey(tbl.Columns[colIdx], vals[colIdx])
+		if err != nil {
+			continue
+		}
+		bt, err := e.OpenIndex(dbName, tbl.Name, colName)
+		if err != nil {
+			continue
+		}
+		_ = bt.Delete(key)
+	}
 }
 
 func (e *DiskEngine) UpdateRow(dbName, tableName string, ptr RowPointer, vals []types.Value) error {
@@ -179,15 +256,29 @@ func (e *DiskEngine) UpdateRow(dbName, tableName string, ptr RowPointer, vals []
 	if err != nil {
 		return err
 	}
-	data, err := Serialise(tbl.Columns, vals)
-	if err != nil {
-		return err
-	}
 	h, err := e.getHeap(dbName, tableName)
 	if err != nil {
 		return err
 	}
-	return h.UpdateRow(ptr, data)
+	mu := e.tableRWMu(dbName, tableName)
+	mu.Lock()
+	defer mu.Unlock()
+	// Remove old index entries before updating.
+	rawData, _ := h.ReadRow(ptr)
+	if rawData != nil {
+		if oldVals, err2 := Deserialise(tbl.Columns, rawData); err2 == nil {
+			e.removeFromIndexes(dbName, tbl, oldVals)
+		}
+	}
+	data, err := Serialise(tbl.Columns, vals)
+	if err != nil {
+		return err
+	}
+	if err := h.UpdateRow(ptr, data); err != nil {
+		return err
+	}
+	e.updateIndexesOnInsert(dbName, tbl, vals, ptr)
+	return nil
 }
 
 func (e *DiskEngine) OpenIndex(dbName, tableName, colName string) (*BTree, error) {
@@ -210,6 +301,9 @@ func (e *DiskEngine) CreateIndex(dbName, tableName string, idx IndexDef) error {
 	if err := e.catalog.AddIndex(dbName, tableName, idx); err != nil {
 		return err
 	}
+	if len(idx.Columns) == 0 {
+		return nil
+	}
 	colName := idx.Columns[0]
 	path := e.indexPath(dbName, tableName, colName)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -219,10 +313,102 @@ func (e *DiskEngine) CreateIndex(dbName, tableName string, idx IndexDef) error {
 	if err != nil {
 		return err
 	}
-	key := btreeKey(dbName, tableName, colName)
+	bKey := btreeKey(dbName, tableName, colName)
 	e.mu.Lock()
-	e.btrees[key] = bt
+	e.btrees[bKey] = bt
 	e.mu.Unlock()
+
+	// Populate the BTree from existing heap data.
+	tbl, err := e.catalog.GetTable(dbName, tableName)
+	if err != nil {
+		return nil // table may not exist yet; ignore
+	}
+	colIdx := tbl.ColIndex(colName)
+	if colIdx < 0 {
+		return nil
+	}
+	_ = e.Scan(dbName, tableName, func(ptr RowPointer, vals []types.Value) error {
+		if colIdx >= len(vals) {
+			return nil
+		}
+		key, err := SerialiseKey(tbl.Columns[colIdx], vals[colIdx])
+		if err != nil {
+			return nil
+		}
+		_ = bt.Insert(key, ptr)
+		return nil
+	})
+	return nil
+}
+
+// VacuumTable compacts a table's heap file by rewriting only live rows and
+// rebuilding all associated B-Tree indexes. Holds an exclusive lock for the
+// full duration to prevent concurrent insert/scan/delete races.
+func (e *DiskEngine) VacuumTable(dbName, tableName string) error {
+	tbl, err := e.catalog.GetTable(dbName, tableName)
+	if err != nil {
+		return err
+	}
+
+	// Acquire exclusive table lock for the entire vacuum operation.
+	mu := e.tableRWMu(dbName, tableName)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Collect all live rows (bypass Scan's own RLock since we already hold the write lock).
+	h, err := e.getHeap(dbName, tableName)
+	if err != nil {
+		return err
+	}
+	type liveRow struct{ vals []types.Value }
+	var rows []liveRow
+	if err := h.Scan(func(_ RowPointer, data []byte) error {
+		vals, err := Deserialise(tbl.Columns, data)
+		if err != nil {
+			return err
+		}
+		cp := make([]types.Value, len(vals))
+		copy(cp, vals)
+		rows = append(rows, liveRow{vals: cp})
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Drop and recreate all index files.
+	for _, idx := range tbl.Indexes {
+		if len(idx.Columns) == 0 {
+			continue
+		}
+		colName := idx.Columns[0]
+		bKey := btreeKey(dbName, tableName, colName)
+		e.mu.Lock()
+		if bt, ok := e.btrees[bKey]; ok {
+			bt.Close()
+			delete(e.btrees, bKey)
+		}
+		e.mu.Unlock()
+		idxPath := e.indexPath(dbName, tableName, colName)
+		_ = os.Remove(idxPath)
+	}
+
+	// Truncate heap.
+	if err := h.Truncate(); err != nil {
+		return err
+	}
+
+	// Re-insert all live rows directly (bypassing Insert's own lock since we hold it).
+	for _, row := range rows {
+		data, err := Serialise(tbl.Columns, row.vals)
+		if err != nil {
+			return err
+		}
+		ptr, err := h.InsertRow(data)
+		if err != nil {
+			return err
+		}
+		e.updateIndexesOnInsert(dbName, tbl, row.vals, ptr)
+	}
 	return nil
 }
 
@@ -288,6 +474,19 @@ func (e *DiskEngine) getHeap(dbName, tableName string) (*HeapFile, error) {
 
 func heapKey(dbName, tableName string) string {
 	return dbName + "/" + tableName
+}
+
+// tableRWMu returns (creating if necessary) the per-table RWMutex.
+func (e *DiskEngine) tableRWMu(dbName, tableName string) *sync.RWMutex {
+	key := heapKey(dbName, tableName)
+	e.tblMuMu.Lock()
+	defer e.tblMuMu.Unlock()
+	if m, ok := e.tblMus[key]; ok {
+		return m
+	}
+	m := &sync.RWMutex{}
+	e.tblMus[key] = m
+	return m
 }
 
 func btreeKey(dbName, tableName, colName string) string {
@@ -435,5 +634,8 @@ func (e *MemEngine) CreateIndex(dbName, tableName string, idx IndexDef) error {
 func (e *MemEngine) DropIndexFiles(dbName, tableName, indexName string) error {
 	return e.catalog.DropIndex(dbName, tableName, indexName)
 }
+
+// VacuumTable is a no-op for the in-memory engine (no tombstones to reclaim).
+func (e *MemEngine) VacuumTable(_, _ string) error { return nil }
 
 func (e *MemEngine) Close() error { return nil }

@@ -887,10 +887,13 @@ func (e *Executor) execVacuum(s *parser.VacuumStmt) (*ResultSet, error) {
 	if e.currentDB == "" {
 		return nil, oerr.New(oerr.ErrInternal, 0, 0, "no database selected", "")
 	}
-	tableName := s.Table
-	if tableName == "" {
-		// VACUUM all tables in the current database.
-		tables := e.catalog.ListTables(e.currentDB)
+
+	tables := []string{s.Table}
+	if s.Table == "" {
+		tables = e.catalog.ListTables(e.currentDB)
+	}
+
+	if !s.Verbose {
 		for _, t := range tables {
 			if err := e.engine.VacuumTable(e.currentDB, t); err != nil {
 				return nil, err
@@ -898,7 +901,32 @@ func (e *Executor) execVacuum(s *parser.VacuumStmt) (*ResultSet, error) {
 		}
 		return &ResultSet{}, nil
 	}
-	return &ResultSet{}, e.engine.VacuumTable(e.currentDB, tableName)
+
+	// VERBOSE: collect before/after counts and return a result set.
+	rs := &ResultSet{
+		Columns: []string{"table", "rows_before", "rows_after"},
+	}
+	for _, t := range tables {
+		var before int64
+		_ = e.engine.Scan(e.currentDB, t, func(_ storage.RowPointer, _ []types.Value) error {
+			before++
+			return nil
+		})
+		if err := e.engine.VacuumTable(e.currentDB, t); err != nil {
+			return nil, err
+		}
+		var after int64
+		_ = e.engine.Scan(e.currentDB, t, func(_ storage.RowPointer, _ []types.Value) error {
+			after++
+			return nil
+		})
+		rs.Rows = append(rs.Rows, []types.Value{
+			{Kind: types.KindString, StrVal: t},
+			{Kind: types.KindInt, IntVal: before},
+			{Kind: types.KindInt, IntVal: after},
+		})
+	}
+	return rs, nil
 }
 
 func (e *Executor) execShow(s *parser.ShowStmt) (*ResultSet, error) {

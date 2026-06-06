@@ -1109,3 +1109,76 @@ func TestCTERecursiveCount(t *testing.T) {
 		t.Fatalf("expected 5 rows from recursive CTE, got %d", len(rs.Rows))
 	}
 }
+
+// ---- VACUUM tests ----
+
+func TestVacuumCompacts(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE vdb;")
+	db.exec_(t, "USE vdb;")
+	db.exec_(t, "CREATE TABLE t (id INT, v INT);")
+	for i := 1; i <= 5; i++ {
+		db.exec_(t, "INSERT INTO t (id, v) VALUES ("+itoa(i)+", "+itoa(i*10)+");")
+	}
+	// Delete 3 rows.
+	db.exec_(t, "DELETE FROM t WHERE id <= 3;")
+	// Scan before vacuum should return 2 rows.
+	rs := db.exec_(t, "SELECT * FROM t;")
+	if len(rs.Rows) != 2 {
+		t.Fatalf("before vacuum: expected 2 rows, got %d", len(rs.Rows))
+	}
+	db.exec_(t, "VACUUM;")
+	// Scan after vacuum should still return 2 rows.
+	rs = db.exec_(t, "SELECT * FROM t;")
+	if len(rs.Rows) != 2 {
+		t.Fatalf("after vacuum: expected 2 rows, got %d", len(rs.Rows))
+	}
+}
+
+func TestVacuumVerbose(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE vdb2;")
+	db.exec_(t, "USE vdb2;")
+	db.exec_(t, "CREATE TABLE t (id INT);")
+	for i := 1; i <= 4; i++ {
+		db.exec_(t, "INSERT INTO t (id) VALUES ("+itoa(i)+");")
+	}
+	db.exec_(t, "DELETE FROM t WHERE id <= 2;")
+	rs := db.exec_(t, "VACUUM VERBOSE t;")
+	if len(rs.Columns) == 0 {
+		t.Fatal("VACUUM VERBOSE should return columns")
+	}
+	if len(rs.Rows) != 1 {
+		t.Fatalf("expected 1 stats row, got %d", len(rs.Rows))
+	}
+	// rows_before should be 2 (after deletes), rows_after should also be 2.
+	if rs.Rows[0][1].IntVal != 2 {
+		t.Errorf("rows_before: want 2, got %d", rs.Rows[0][1].IntVal)
+	}
+	if rs.Rows[0][2].IntVal != 2 {
+		t.Errorf("rows_after: want 2, got %d", rs.Rows[0][2].IntVal)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	buf := make([]byte, 0, 10)
+	for n > 0 {
+		buf = append(buf, byte('0'+n%10))
+		n /= 10
+	}
+	// reverse
+	for i, j := 0, len(buf)-1; i < j; i, j = i+1, j-1 {
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	if neg {
+		return "-" + string(buf)
+	}
+	return string(buf)
+}
