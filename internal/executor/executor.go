@@ -150,6 +150,8 @@ func (e *Executor) execute(plan planner.LogicalPlan) (*ResultSet, error) {
 		return e.executeJoin(p)
 	case *planner.ExplainPlan:
 		return e.executeExplain(p)
+	case *planner.WindowPlan:
+		return e.executeWindow(p)
 	case *planner.CTEScanPlan:
 		return e.executeCTEScan(p)
 	case *planner.RecursiveCTEPlan:

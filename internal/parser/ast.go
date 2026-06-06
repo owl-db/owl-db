@@ -537,6 +537,20 @@ type JsonAccessExpr struct {
 // StarExpr represents the bare * wildcard.
 type StarExpr struct{}
 
+// WindowSpec describes the OVER (PARTITION BY ... ORDER BY ...) clause.
+type WindowSpec struct {
+	PartitionBy []Expr
+	OrderBy     []OrderByClause
+}
+
+// WindowExpr wraps a function call with an OVER clause.
+type WindowExpr struct {
+	Func *CallExpr
+	Over WindowSpec
+}
+
+func (*WindowExpr) exprNode() {}
+
 // SprintExpr renders expr back to an OQL source string.
 // Used to serialise CHECK constraint expressions for storage.
 func SprintExpr(e Expr) string {

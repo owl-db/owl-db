@@ -126,12 +126,19 @@ func (p *Planner) planSelectWithCTEs(s *parser.SelectStmt, inherited map[string]
 
 	// Detect aggregates in the SELECT list or HAVING.
 	hasAgg := containsAggregate(s.Columns) || s.Having != nil || len(s.GroupBy) > 0
-	if hasAgg {
+	hasWin := containsWindowExpr(s.Columns)
+	if hasAgg && !hasWin {
 		plan = &AggregatePlan{
 			Input:      plan,
 			GroupBy:    s.GroupBy,
 			Aggregates: s.Columns,
 			Having:     s.Having,
+		}
+	} else if hasWin {
+		plan = &WindowPlan{
+			Input:       plan,
+			SelectExprs: s.Columns,
+			OrderBy:     s.OrderBy,
 		}
 	} else {
 		// Plain projection.
@@ -314,6 +321,29 @@ func (p *Planner) planUpsert(s *parser.UpsertStmt) (LogicalPlan, error) {
 		SetClauses:     s.SetClauses,
 		DoNothing:      s.DoNothing,
 	}, nil
+}
+
+// containsWindowExpr returns true if any SelectExpr contains a WindowExpr.
+func containsWindowExpr(exprs []parser.SelectExpr) bool {
+	for _, se := range exprs {
+		if exprHasWindowExpr(se.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHasWindowExpr(e parser.Expr) bool {
+	if _, ok := e.(*parser.WindowExpr); ok {
+		return true
+	}
+	switch ex := e.(type) {
+	case *parser.BinaryExpr:
+		return exprHasWindowExpr(ex.Left) || exprHasWindowExpr(ex.Right)
+	case *parser.UnaryExpr:
+		return exprHasWindowExpr(ex.Expr)
+	}
+	return false
 }
 
 // containsAggregate returns true if any SelectExpr contains an aggregate call.

@@ -896,6 +896,90 @@ func TestHashJoinNoMatch(t *testing.T) {
 	}
 }
 
+// ---- Window function tests ----
+
+func TestRowNumber(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE t (id INT, dept VARCHAR(50));")
+	db.exec_(t, "INSERT INTO t (id, dept) VALUES (1, 'eng'), (2, 'eng'), (3, 'sales');")
+	rs := db.exec_(t, "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+	// row numbers should be 1, 2, 3 in order
+	for i, row := range rs.Rows {
+		if row[1].IntVal != int64(i+1) {
+			t.Fatalf("row %d: expected rn=%d, got %d", i, i+1, row[1].IntVal)
+		}
+	}
+}
+
+func TestRank(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE scores (player VARCHAR(50), score INT);")
+	db.exec_(t, "INSERT INTO scores (player, score) VALUES ('A', 100), ('B', 100), ('C', 90);")
+	rs := db.exec_(t, "SELECT player, RANK() OVER (ORDER BY score DESC) AS rnk FROM scores;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+	// A and B tie at rank 1; C is rank 3 (RANK skips 2).
+	ranks := map[string]int64{}
+	for _, row := range rs.Rows {
+		ranks[row[0].StrVal] = row[1].IntVal
+	}
+	if ranks["A"] != 1 || ranks["B"] != 1 {
+		t.Fatalf("A and B should both be rank 1, got A=%d B=%d", ranks["A"], ranks["B"])
+	}
+	if ranks["C"] != 3 {
+		t.Fatalf("C should be rank 3, got %d", ranks["C"])
+	}
+}
+
+func TestWindowPartitionSum(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE sales (dept VARCHAR(50), amount INT);")
+	db.exec_(t, "INSERT INTO sales (dept, amount) VALUES ('eng', 100), ('eng', 200), ('sales', 50);")
+	rs := db.exec_(t, "SELECT dept, SUM(amount) OVER (PARTITION BY dept) AS dept_total FROM sales;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+	for _, row := range rs.Rows {
+		dept := row[0].StrVal
+		total := row[1].IntVal
+		if dept == "eng" && total != 300 {
+			t.Fatalf("eng dept total should be 300, got %d", total)
+		}
+		if dept == "sales" && total != 50 {
+			t.Fatalf("sales dept total should be 50, got %d", total)
+		}
+	}
+}
+
+func TestLag(t *testing.T) {
+	db := newTestDB(t)
+	db.exec_(t, "CREATE DATABASE mydb;")
+	db.exec_(t, "USE mydb;")
+	db.exec_(t, "CREATE TABLE vals (id INT, v INT);")
+	db.exec_(t, "INSERT INTO vals (id, v) VALUES (1, 10), (2, 20), (3, 30);")
+	rs := db.exec_(t, "SELECT id, LAG(v, 1) OVER (ORDER BY id) AS prev FROM vals;")
+	if len(rs.Rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rs.Rows))
+	}
+	// First row should have NULL for prev; second should be 10; third 20.
+	if !rs.Rows[0][1].IsNull {
+		t.Fatalf("first row LAG should be NULL")
+	}
+	if rs.Rows[1][1].IntVal != 10 {
+		t.Fatalf("second row LAG should be 10, got %d", rs.Rows[1][1].IntVal)
+	}
+}
+
 // ---- CTE tests ----
 
 func TestCTENonRecursive(t *testing.T) {

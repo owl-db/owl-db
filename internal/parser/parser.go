@@ -2165,7 +2165,11 @@ func (p *Parser) parsePrimary() (Expr, error) {
 	case lexer.TokCoalesce, lexer.TokNullif, lexer.TokIfNull, lexer.TokIIF,
 		lexer.TokCount, lexer.TokSum, lexer.TokAvg, lexer.TokMin, lexer.TokMax:
 		p.advance()
-		return p.parseCall(tok.Literal)
+		ce, err := p.parseCall(tok.Literal)
+		if err != nil {
+			return nil, err
+		}
+		return p.maybeParseOver(ce)
 
 	case lexer.TokIdent:
 		name := tok.Literal
@@ -2181,7 +2185,11 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		}
 		// function call
 		if p.check(lexer.TokLParen) {
-			return p.parseCall(name)
+			ce, err := p.parseCall(name)
+			if err != nil {
+				return nil, err
+			}
+			return p.maybeParseOver(ce)
 		}
 		return &IdentExpr{Name: name}, nil
 	}
@@ -2198,7 +2206,11 @@ func (p *Parser) parsePrimary() (Expr, error) {
 			return &QualifiedIdent{Table: tok.Literal, Column: col}, nil
 		}
 		if p.check(lexer.TokLParen) {
-			return p.parseCall(tok.Literal)
+			ce, err := p.parseCall(tok.Literal)
+			if err != nil {
+				return nil, err
+			}
+			return p.maybeParseOver(ce)
 		}
 		return &IdentExpr{Name: tok.Literal}, nil
 	}
@@ -2319,6 +2331,54 @@ func (p *Parser) parseCall(name string) (*CallExpr, error) {
 	return ce, nil
 }
 
+// maybeParseOver wraps ce in a WindowExpr if followed by OVER.
+func (p *Parser) maybeParseOver(ce *CallExpr) (Expr, error) {
+	if !p.check(lexer.TokOver) {
+		return ce, nil
+	}
+	p.advance() // OVER
+	if _, err := p.expect(lexer.TokLParen); err != nil {
+		return nil, err
+	}
+	spec, err := p.parseWindowSpec()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(lexer.TokRParen); err != nil {
+		return nil, err
+	}
+	return &WindowExpr{Func: ce, Over: spec}, nil
+}
+
+// parseWindowSpec parses [PARTITION BY exprs] [ORDER BY cols] inside OVER (...).
+func (p *Parser) parseWindowSpec() (WindowSpec, error) {
+	var spec WindowSpec
+	if p.check(lexer.TokPartition) {
+		p.advance()
+		if !p.checkLiteral("by") {
+			return spec, p.errorf(p.peek(), "expected BY after PARTITION")
+		}
+		p.advance()
+		exprs, err := p.parseExprList()
+		if err != nil {
+			return spec, err
+		}
+		spec.PartitionBy = exprs
+	}
+	if p.check(lexer.TokOrderBy) {
+		p.advance()
+		if p.checkLiteral("by") {
+			p.advance()
+		}
+		cols, err := p.parseOrderByList()
+		if err != nil {
+			return spec, err
+		}
+		spec.OrderBy = cols
+	}
+	return spec, nil
+}
+
 // ---- Helpers ----
 
 func (p *Parser) parseExprList() ([]Expr, error) {
@@ -2437,7 +2497,9 @@ func isNonReservedKeyword(tt lexer.TokenType) bool {
 		lexer.TokRead, lexer.TokWrite, lexer.TokIsolation,
 		lexer.TokNoAction, lexer.TokConflict, lexer.TokNothing, lexer.TokExcluded,
 		lexer.TokMatched, lexer.TokReferences, lexer.TokRecursive,
-		lexer.TokReturning, lexer.TokExplain, lexer.TokAnalyze:
+		lexer.TokReturning, lexer.TokExplain, lexer.TokAnalyze,
+		lexer.TokOver, lexer.TokPartition, lexer.TokRows,
+		lexer.TokRange, lexer.TokUnbounded, lexer.TokPreceding, lexer.TokFollowing:
 		return true
 	}
 	return false

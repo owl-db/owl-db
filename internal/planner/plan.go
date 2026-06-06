@@ -147,6 +147,13 @@ type ExplainPlan struct {
 	Analyze bool
 }
 
+// WindowPlan computes window functions over its input.
+type WindowPlan struct {
+	Input       LogicalPlan
+	SelectExprs []parser.SelectExpr
+	OrderBy     []parser.OrderByClause
+}
+
 // CTEScanPlan is a sentinel that at runtime resolves to the named CTE's result.
 type CTEScanPlan struct {
 	Name  string
@@ -180,5 +187,6 @@ func (*DDLPlan) planNode()       {}
 func (*UtilityPlan) planNode()   {}
 func (*MergePlan) planNode()       {}
 func (*ExplainPlan) planNode()     {}
-func (*CTEScanPlan) planNode()     {}
+func (*CTEScanPlan) planNode()      {}
 func (*RecursiveCTEPlan) planNode() {}
+func (*WindowPlan) planNode()       {}

@@ -84,6 +84,11 @@ func formatNode(plan LogicalPlan, indent int, b *strings.Builder) {
 	case *ExplainPlan:
 		fmt.Fprintf(b, "%sExplainPlan\n", prefix)
 		formatNode(p.Input, indent+1, b)
+	case *WindowPlan:
+		fmt.Fprintf(b, "%sWindowPlan\n", prefix)
+		if p.Input != nil {
+			formatNode(p.Input, indent+1, b)
+		}
 	case *CTEScanPlan:
 		fmt.Fprintf(b, "%sCTEScanPlan [%s]\n", prefix, p.Name)
 	case *RecursiveCTEPlan:

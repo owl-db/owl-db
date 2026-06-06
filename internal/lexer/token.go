@@ -140,6 +140,16 @@ const (
 	TokAnalyze
 	TokRecursive
 
+	// Window function tokens
+	TokOver
+	TokPartition
+	TokRows
+	TokRange
+	TokUnbounded
+	TokPreceding
+	TokFollowing
+	TokCurrentRow
+
 	// Type keywords
 	TokIntType
 	TokSmallInt
@@ -330,7 +340,16 @@ var keywords = map[string]TokenType{
 	"returning": TokReturning,
 	"explain":   TokExplain,
 	"analyze":   TokAnalyze,
-	"recursive": TokRecursive,
+	"recursive":   TokRecursive,
+	"over":        TokOver,
+	"partition":   TokPartition,
+	"rows":        TokRows,
+	"range":       TokRange,
+	"unbounded":   TokUnbounded,
+	"preceding":   TokPreceding,
+	"following":   TokFollowing,
+	"current":     TokIdent, // "CURRENT" resolved by parser as CURRENT ROW
+	"row":         TokIdent, // "ROW" resolved by parser
 	"databases": TokIdent,
 	"tables":    TokIdent,
 	"indexes":   TokIdent,
