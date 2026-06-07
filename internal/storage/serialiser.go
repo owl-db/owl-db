@@ -9,6 +9,15 @@ import (
 	"github.com/hemish/owldb/internal/types"
 )
 
+// SerialiseKey encodes a single column value as a B-Tree lookup key.
+// A NULL value is encoded as a single zero byte (sorts before all real values).
+func SerialiseKey(col ColumnDef, val types.Value) ([]byte, error) {
+	if val.IsNull {
+		return []byte{0x00}, nil
+	}
+	return encodeValue(col, val)
+}
+
 // Serialise encodes a row of values into a binary blob.
 // Format: [null_bitmap: ceil(ncols/8) bytes][col0 bytes][col1 bytes]...
 func Serialise(cols []ColumnDef, vals []types.Value) ([]byte, error) {
